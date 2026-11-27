@@ -506,7 +506,9 @@ class ServoTeleoperatorSim:
             current_qpos[:7] = np.array([0.0, -0.6, 0.0, 1.8, 0.0, 0.8, 0.0],
                                         dtype=np.float32)
             agent.reset(current_qpos)
-
+        else: 
+            # 对于其他机械臂，使用默认初始姿态
+            pass
     def pose_consumer_loop(self, on_pose):
         """Simulation control consumer thread: periodically get angle data and control simulation
         
