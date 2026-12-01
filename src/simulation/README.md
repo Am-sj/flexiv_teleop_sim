@@ -17,7 +17,7 @@ cd src/simulation
 ```
 
 `uarm` 是当前已有环境的名称；使用其他环境时，激活自己的环境即可。
-参考环境为 Python 3.10、PyTorch 2.8.0、SAPIEN 3.0.1、Gymnasium 0.29.1、
+仿真参考环境为 Python 3.10、PyTorch 2.8.0、SAPIEN 3.0.1、Gymnasium 0.29.1、
 PySerial 3.5。完整依赖见根目录 [requirements.txt](../../requirements.txt)。
 
 本仓库内的 `mani_skill` 包含新增的机器人注册、控制器和场景，运行时应加载本地代码：
@@ -38,8 +38,8 @@ python -c "import mani_skill; print(mani_skill.__file__)"
 | 双臂 `--headless --output …` | 不需要 | 需要 |
 | 下文的 CPU 单元测试 | 不需要 | 不需要 |
 
-这些脚本直接使用 Python 和串口，不需要启动 ROS。现有机器人和底座网格已随代码保存，
-运行时不需要 xacro、gmsh、原始 STP 或 Flexiv RDK。
+这些仿真脚本直接使用 Python 和串口，不需要启动 ROS。现有机器人和底座网格已随代码保存，
+仿真运行时不需要 xacro、gmsh、原始 STP 或 Flexiv RDK；真机依赖见下文。
 
 ## 单臂查看
 
@@ -228,28 +228,126 @@ python dual_teleop_sim.py --scene Empty-v1 --left-port /dev/ttyUSB0 --right-port
 
 ### 真机运行
 
-真机入口使用 Flexiv RDK 控制两台 Rizon4。Rizon4 环境安装指定版本：
+入口 [dual_teleop_real.py](dual_teleop_real.py) 仅支持 Linux，使用两套 UArm 控制两台 Rizon4。
+Windows 不支持该真机入口。Linux / Python 3.10 的最小依赖如下，无需安装仿真依赖、GPU 或 ROS：
 
 ```bash
-python -m pip install flexivrdk==1.9.4.1
+python -m pip install numpy==1.26.4 pyserial==3.5 flexivrdk==1.9.4.1
 ```
 
-该版本对应机器人软件 v3.11.3；此入口不支持面向 Enlight 系列的 RDK 2.x。
-将命令中的机器人序列号、Grav 设备名称和 UArm 串口替换为现场配置：
+该 RDK 版本对应机器人软件 v3.11.3；入口严格检查版本，不支持 RDK 2.x。
+目标 Linux 还须满足 1.9.4.1 wheel 的 Python 版本、CPU 架构及 glibc 要求；
+若 pip 提示无匹配包，应使用匹配环境，不应直接升级到 RDK 2.x。
+以下命令仍从 `src/simulation` 执行。
+
+| 启动前准备 | 要求 |
+| --- | --- |
+| 机器人 | 人工将两台机器人准备为 Operational、IDLE，排除故障；核对网络可达及左右序列号。程序不调用 `Robot.Enable` 或 `ClearFault` |
+| 主臂串口 | 左右必须是不同设备，波特率 115200；优先使用 `/dev/serial/by-id/` 的稳定路径，但设备不保证提供唯一 ID，可改用 `/dev/serial/by-path/` 或现场 udev 规则 |
+| 串口权限 | 用 `ls -l` 检查实际设备节点的所属组与权限，按现场组授权当前用户，组变更后重新登录；不要 `chmod 777`，也不要用 `sudo` 运行控制程序 |
+| UArm 支撑 | 启动前扶稳或支撑两台 UArm；程序打开串口时会向 8 个舵机发送 `PULK` 解锁命令，舵机解锁后可能因重力下落 |
+| GN01 设备 | 使用 Flexiv Elements → Settings → Device 中的完整、精确设备名，两侧分别填写；夹爪控制默认开启，名称必填 |
+| Tool / 负载 | 现场正确配置实际工具与负载；Tool 名默认沿用该侧夹爪设备名，不同名时显式传 `--left-tool-name` / `--right-tool-name`，程序在 IDLE 中切换 |
+
+程序先只读检查两台机器人，再打开并初始化/解锁主臂。夹爪设置先读取 `params().name`：
+已启用同名设备则复用，异名则拒绝；空名称才尝试 `Enable` 并复核，不自动 `Disable`。
+未启用夹爪时首次 `params()` 的实际行为尚未在硬件验证，若异常需现场人工确认配置，
+程序不会吞掉异常继续运行。
+若一侧 UArm 已完成初始化而另一侧串口打开或初始化失败，前一侧可能已经解锁；排查期间继续扶稳两台主臂。
+程序退出、启动失败或运行故障后只关闭串口，不会恢复 UArm 舵机力矩。退出后先安全放置主臂，
+再按现场设备流程确认如何重新锁定或断电；不要假设程序已恢复力矩。
+
+将下例的序列号、串口路径、设备名和 Tool 名替换为现场值；Tool 与设备同名时可省略最后两个参数：
 
 ```bash
 python dual_teleop_real.py \
   --left-robot-sn "LEFT_RIZON4_SERIAL_NUMBER" \
   --right-robot-sn "RIGHT_RIZON4_SERIAL_NUMBER" \
-  --left-port /dev/ttyUSB0 \
-  --right-port /dev/ttyUSB1 \
+  --left-port /dev/serial/by-id/LEFT_UARM_ID \
+  --right-port /dev/serial/by-id/RIGHT_UARM_ID \
   --left-gripper-name "LEFT_GN01_DEVICE_NAME" \
-  --right-gripper-name "RIGHT_GN01_DEVICE_NAME"
+  --right-gripper-name "RIGHT_GN01_DEVICE_NAME" \
+  --left-tool-name "LEFT_CONFIGURED_TOOL_NAME" \
+  --right-tool-name "RIGHT_CONFIGURED_TOOL_NAME"
 ```
 
-两台机器人必须已由现场人员置于 Operational、IDLE 状态。程序不会自动使能机器人、清除故障或执行 Grav 初始化。启动后先将两侧 UArm 放到参考姿态并在终端按 Enter 标定；两侧标定成功后，检查工作空间并再次按 Enter 才会开始控制。GN01 扳机控制默认开启；只有明确需要时才传 `--init-grippers` 请求夹爪初始化。按 `q` 后回车或 Ctrl+C 停止。
+`--no-grippers` 同时跳过本入口的夹爪与 Tool 设置，此时 Tool 名参数不会执行
+`Tool.Switch`；现场仍须手动配置实际工具/负载，不表示移除了物理夹爪。
+该选项下可省略夹爪名称，且不能与 `--init-grippers` 同用。
 
-首版使用默认关节映射 `[1,-1,1,1,1,1,1]`，第 8 通道按压切换夹爪。目标限制为 RDK 实机限位与 Rizon4 URDF 限位的交集，默认关节速度/加速度上限分别为 `0.5 rad/s` 和 `1.0 rad/s²`。真机入口没有碰撞检测或路径规划；首次运行必须在可急停、低速且工作空间清空的条件下验证。
+| 顺序 | 操作与程序行为 |
+| --- | --- |
+| 1. 标定 | 两侧 UArm 放到参考姿态、松开扳机并保持不动，在启动终端按 Enter；两侧完整读取 8 通道后一起提交零点 |
+| 2. 设置夹爪 / Tool | 程序保持机器人 IDLE，依次完成夹爪与 Tool 设置；默认不执行夹爪初始化 |
+| 3. 可选初始化 | 仅传入 `--init-grippers` 时请求初始化；每侧收到提示后，人工等该侧初始化完成再按 Enter，之后处理另一侧 |
+| 4. 最终确认 | 两侧 UArm 回到原标定零点、松开扳机并保持不动；检查工作空间后再次按 Enter。不会静默重新归零 |
+| 5. 开始跟随 | 只接受最终确认后开始读取的新帧，检查零点与扳机，再读取两侧从臂实测关节基准，依次切到 `NRT_JOINT_POSITION`；首目标还需通过位置检查 |
+| 6. 退出 / 故障 | `q` 或 `quit` 后 Enter、Ctrl+C、SIGTERM、标准输入 EOF 均触发停止清理；故障退出后排查原因，重启并重新标定 |
+
+前 7 通道按关节空间相对映射：
+`目标 = 启动实测基准 + [1,-1,1,1,1,1,1] × 主臂相对标定偏移`，不使用 IK。
+每关节相对偏移默认裁剪至 ±1 rad，再按 RDK 实机与 Rizon4 URDF 绝对限位的交集裁剪。
+第 8 通道相对标定角度 `≤ −40°` 时切换一次开合，持续按住不重复，
+松回 `≥ −30°` 才允许再次触发。启动不自动张爪；首次按压请求闭合，之后交替开合。
+首次使用应清空工作空间、保持低速并逐关节核对真实方向。夹爪默认请求速度为 `0.05 m/s`、夹持力为 `20 N`，按 GN01 `params()` 返回范围限幅。
+
+真机入口不支持标定失败后按 Enter 重试，也不支持运行中输入 `r` 重标定；失败或需要重新标定时应退出并重启程序。
+
+| 参数 | 默认值 | 含义 |
+| --- | --- | --- |
+| `--left-robot-sn` / `--right-robot-sn` | 必填 | 左右 Rizon4 序列号，去除首尾空白后必须不同 |
+| `--left-port` / `--right-port` | `/dev/ttyUSB0` / `/dev/ttyUSB1` | 建议显式替换为稳定路径 |
+| `--left-gripper-name` / `--right-gripper-name` | 夹爪控制开启时必填 | 两侧 GN01 的完整设备名 |
+| `--left-tool-name` / `--right-tool-name` | 默认沿用同侧夹爪名 | 两侧已配置的 Tool 名 |
+| `--rate` | 50 Hz | 关节目标下发频率，允许 0.1–100 Hz |
+| `--leader-rate` | 50 Hz | 每侧完整 8 通道采集目标频率，允许 0.1–100 Hz |
+| `--serial-timeout` | 0.025 s | 每个舵机查询的截止时间，并非整帧超时 |
+| `--sample-timeout` | 0.25 s | 样本有效期，从整帧开始读取时计龄，保守反映最旧关节 |
+| `--first-sample-timeout` | 2 s | 等待两侧标定帧或最终确认后的启动新帧 |
+| `--max-sample-skew` | 0.1 s | 左右样本采集起始时间的最大差值 |
+| `--start-tolerance` | 0.05 rad | 启动时主臂前 7 通道零点容差，以及首目标与从臂基准、当前位置的容差 |
+| `--max-joint-step` | 0.35 rad | 连续接受的新帧之间，前 7 通道任一关节的最大偏移跳变；重复帧不重复判定跳变，低控制频率等待时按最多 20 ms 的采样轮询粒度检查 |
+| `--max-joint-offset` | 1 rad | 每关节相对启动基准的偏移限幅 |
+| `--max-joint-velocity` | 0.5 rad/s | 传给 RDK 的速度上限，同时受机器人/URDF 上限约束 |
+| `--max-joint-acceleration` | 1 rad/s² | 传给 RDK 的加速度上限 |
+| `--no-grippers` | 不传，夹爪控制开启 | 传入后跳过夹爪和 Tool 设置 |
+| `--init-grippers` | 关闭 | 显式请求 GN01 初始化；与 `--no-grippers` 冲突 |
+| `--debug-angles` | 关闭 | 开启后每侧约每秒输出一次相对标定零点的偏移角（deg） |
+
+所有数值参数须为有限正数。采集和下发独立调度，50 Hz 是目标而非保证：
+串口顺序查询 8 通道，PRAD 查询没有固定休眠；仅初始化命令保留原有 8 ms
+`Event.wait` 发送间隔。两侧关节目标全部验证后，先依次下发两臂关节命令，再处理夹爪。
+SDK 调用保留在同一主线程；有效期内允许复用样本并重复发送目标，
+`SendJointPosition` 的重复调用会在线重规划，实际跟随效果需现场验证。
+
+样本过期、左右时间差超限、序号/时间倒退、非法数据、关节偏移跳变、串口断连/超时，
+或任一机器人故障、失去 Operational/预期模式时，均停止整套遥操作，不自动恢复。
+协议按 `!` 完整帧及通道匹配，但没有 request ID；超时后退出、不自动重试，
+仍无法完全排除迟到的同通道回复被下一次查询接收这一协议边界。
+目标限幅、超周期及耗时 SDK 调用告警限频；运行中约每 5 秒输出 `[STATS]`，
+包含实际控制 Hz、两侧采集 Hz、样本年龄和该统计窗口的超周期次数 `overruns`。
+
+必须满足 `1 / --leader-rate < --sample-timeout`。低频控制等待按最多 20 ms 分片检查退出、状态与样本及关节跳变；耗时 SDK 调用仍可能延迟这些检查。
+退出时依次尽力调用已参与切模机器人的 `Robot.Stop()`，随后清理夹爪与串口。
+两台机器人的停止调用不是同时执行；若第一侧调用阻塞，第二侧的停止会延后。
+紧急情况下使用现场硬件急停，不要依赖 `q`、Ctrl+C 或程序故障处理代替硬件急停。
+RDK 1.9.4.1 的原生 `Robot.Stop()` 阻塞至完全停止，无法保证停止完成期限，
+也无法保证两臂同时停稳。此入口不是硬实时控制，没有碰撞检测或路径规划，不能替代硬件急停。
+
+本次 Linux 验证环境为 WSL2 Ubuntu、Python 3.10.12、glibc 2.35，
+不属于实体机实时验证，也不代表所有 Linux 环境均受支持。
+验证记录：Linux 46 项单元测试通过，独立 Linux PTY / 信号进程验证通过。
+这些测试使用模拟串口和模拟 RDK，不验证真实串口响应、RDK 设备配置、Tool/夹爪动作、
+机器人运动效果或实体机停止时间。尚未连接真实机器人与主臂测试，上述结果不代表真机验证。
+首次实机运行应清空工作空间、确认硬件急停可用，并在低速下逐侧核对关节方向、夹爪动作和停止行为；
+完成现场验证前，不要执行有人或有物体靠近的操作任务。
+在本目录可运行：
+
+```bash
+python -m unittest test_dual_teleop_real
+```
+
+该命令需在 Linux 下运行。
 
 ## 双臂装配
 
@@ -357,14 +455,18 @@ finally:
 
 ```bash
 python -m unittest test_dual_flexiv test_flexiv_rizon4 test_teleop_sim test_dual_teleop_sim
+# 仅 Linux 下额外运行真机回归测试：
+python -m unittest test_dual_teleop_real
 ```
 
-这些测试使用 CPU 物理和模拟串口数据，不会驱动硬件，也不验证实际串口线缆或 GPU 窗口。
+这些测试使用 CPU 物理和模拟串口/RDK 数据，不会驱动硬件，也不验证实际串口线缆或 GPU 窗口。
 
 | 文件或目录 | 内容 |
 | --- | --- |
 | [teleop_sim.py](teleop_sim.py) | Zhonglin 串口、手动标定、扳机与关节映射 |
 | [dual_teleop_sim.py](dual_teleop_sim.py) | 双 USB 主臂采集、独立标定、双臂动作路由 |
+| [dual_teleop_real.py](dual_teleop_real.py) | 双 UArm 真机关节遥操作、夹爪控制与故障停机 |
+| [test_dual_teleop_real.py](test_dual_teleop_real.py) | 真机入口硬件无关回归测试 |
 | [dual_flexiv_viewer.py](dual_flexiv_viewer.py) | 双臂窗口查看、无窗口运行、PNG 输出 |
 | [flexiv_rizon4.py](mani_skill/agents/robots/flexiv_rizon4/flexiv_rizon4.py) | Rizon4 + Grav 控制器、关键帧、TCP 与接触检测 |
 | [flexiv_dual_arm.py](mani_skill/envs/tasks/flexiv_dual_arm.py) | 双臂环境、底座碰撞、安装与复位 |
@@ -372,5 +474,5 @@ python -m unittest test_dual_flexiv test_flexiv_rizon4 test_teleop_sim test_dual
 | [底座资产](mani_skill/assets/scenes/flexiv_dual_arm/README.md) | STEP 网格、安装配置与转换脚本 |
 | [双臂详细说明](DUAL_FLEXIV.md) | 安装坐标、默认关节角与 CAD 转换命令 |
 
-当前范围为仿真位置控制、关节空间遥操作及单臂运动参考的双臂 TCP 映射，未实现真实 Flexiv RDK 控制、主臂重力补偿、
-夹持力反馈。双 UArm 串口遥操作已提供，真实硬件关节方向需现场验证。
+仿真入口范围为位置控制、关节空间遥操作及单臂运动参考的双臂 TCP 映射，不使用真实 Flexiv RDK 控制；
+真机关节遥操作见上文“真机运行”。尚未实现主臂重力补偿、夹持力反馈，真实硬件关节方向需现场验证。

@@ -5,11 +5,14 @@ No robot is enabled and no fault is cleared by this program.
 """
 
 import argparse
+from dataclasses import dataclass
 from importlib.metadata import PackageNotFoundError, version as distribution_version
+import os
 from pathlib import Path
-from queue import Empty, Queue
+from queue import Empty, Full, Queue
 import re
 import select
+import signal
 import sys
 from threading import Event, Thread
 import time
@@ -47,6 +50,32 @@ DEFAULT_MAX_JOINT_ACCELERATION = 1.0
 ZERO_VEL = [0.0] * 7
 GRIPPER_VELOCITY = 0.05
 GRIPPER_FORCE = 20.0
+PRAD_COMMAND_RE = re.compile(r"#([0-9]{3})PRAD!")
+ANGLE_FRAME_RE = re.compile(r"#([0-9]{3})P([0-9]{4})!")
+
+
+@dataclass(frozen=True)
+class LeaderSample:
+    offsets: np.ndarray
+    captured_at: float
+    sequence: int
+
+
+class _StopRequested(RuntimeError):
+    """An intentional shutdown, distinct from an acquisition failure."""
+
+
+def _validate_options(**values):
+    for name, value in values.items():
+        if not np.isfinite(value) or value <= 0:
+            raise ValueError(f"--{name.replace('_', '-')} must be finite and positive")
+        if name in {"rate", "leader_rate"} and not 0.1 <= value <= 100.0:
+            raise ValueError(f"--{name.replace('_', '-')} must be in [0.1, 100] Hz")
+
+
+def _require_linux():
+    if sys.platform != "linux":
+        raise RuntimeError("dual_teleop_real.py requires Linux; Windows is not supported")
 
 
 def load_flexiv_rdk():
@@ -69,27 +98,39 @@ def load_flexiv_rdk():
 class SerialLeader:
     """Own one UArm serial port and publish calibrated angle offsets."""
 
-    def __init__(self, side, port, rate, stop_event, errors, debug_angles=False):
-        if not np.isfinite(rate) or rate <= 0:
-            raise ValueError("--rate must be finite and positive")
+    def __init__(self, side, port, rate, stop_event, errors, debug_angles=False,
+                 serial_timeout=0.025):
+        _require_linux()
+        _validate_options(leader_rate=rate, serial_timeout=serial_timeout)
         self.side = side
         self.port = port
         self.rate = rate
         self.stop_event = stop_event
         self.errors = errors
         self.debug_angles = debug_angles
+        self.serial_timeout = float(serial_timeout)
+        self._rx_buffer = bytearray()
+        self._sequence = 0
+        self._closed = False
+        self._cancel_requested = False
+        self._last_debug = float("-inf")
         self.calibration_requested = Event()
         self.calibration_ready = Event()
         self.calibrated = Event()
         self.samples = Queue(maxsize=1)
         self.calibration_candidate = None
         self.zero_angles = None
-        self.ser = serial.Serial(port, BAUDRATE, timeout=0.01, write_timeout=0.5)
+        if self.stop_event.is_set():
+            raise _StopRequested("Stopped before opening UArm serial ports")
+        options = dict(timeout=min(0.005, self.serial_timeout),
+                       write_timeout=self.serial_timeout, exclusive=True)
+        self.ser = None
         self.thread = Thread(target=self._loop, name=f"{side}-uarm-serial", daemon=True)
         try:
+            self.ser = serial.Serial(port, BAUDRATE, **options)
             self._init_servos()
-        except Exception:
-            self.ser.close()
+        except BaseException:
+            self.close()
             raise
 
     def _init_servos(self):
@@ -99,20 +140,83 @@ class SerialLeader:
             self.send_command(f"#{index:03d}PULK!")
 
     def send_command(self, command):
-        self.ser.write(command.encode("ascii"))
-        time.sleep(0.008)
-        return self.ser.read_all().decode("ascii", errors="ignore")
+        if self.stop_event.is_set():
+            raise _StopRequested(f"{self.side} serial acquisition stopped")
+        query = PRAD_COMMAND_RE.fullmatch(command)
+        if query is None and not (
+                command == "#000PVER!" or command == "#000PCSK!"
+                or re.fullmatch(r"#[0-9]{3}PULK!", command)):
+            raise ValueError(f"Unsupported UArm command: {command!r}")
+        if query is not None:
+            # The protocol has no request ID. Discard bytes left before this query;
+            # a timed-out query is fatal and is never retried on this connection.
+            self._rx_buffer.clear()
+            self.ser.reset_input_buffer()
+        deadline = time.monotonic() + self.serial_timeout
+        encoded = command.encode("ascii")
+        if self.stop_event.is_set():
+            raise _StopRequested(f"{self.side} serial acquisition stopped")
+        written = self.ser.write(encoded)
+        if written is not None and written != len(encoded):
+            raise OSError(f"{self.side} UArm serial write was incomplete")
+        if query is None:
+            # PCSK/PULK have no required ACK. Preserve their original order/count
+            # and their original initialization-only pacing. PVER is informational.
+            if self.stop_event.wait(0.008):
+                raise _StopRequested(f"{self.side} serial initialization stopped")
+            return ""
+        expected_servo = int(query.group(1))
+        while not self.stop_event.is_set():
+            if time.monotonic() >= deadline:
+                break
+            while b"!" in self._rx_buffer:
+                end = self._rx_buffer.index(b"!") + 1
+                frame = bytes(self._rx_buffer[:end]).strip(b"\r\n")
+                del self._rx_buffer[:end]
+                channel = re.match(rb"#([0-9]{3})", frame)
+                if channel is None or int(channel.group(1)) != expected_servo:
+                    continue
+                try:
+                    text = frame.decode("ascii")
+                except UnicodeDecodeError as exc:
+                    raise ValueError(
+                        f"{self.side} servo {expected_servo:03d}: "
+                        f"invalid non-ASCII response {frame!r}"
+                    ) from exc
+                if ANGLE_FRAME_RE.fullmatch(text) is None:
+                    raise ValueError(
+                        f"{self.side} servo {expected_servo:03d}: invalid response {frame!r}"
+                    )
+                if time.monotonic() >= deadline:
+                    break
+                return text
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            self.ser.timeout = min(0.005, remaining)
+            waiting = self.ser.in_waiting
+            chunk = self.ser.read(max(1, min(waiting, 4096)))
+            if chunk:
+                self._rx_buffer.extend(chunk)
+                if len(self._rx_buffer) > 4096:
+                    raise ValueError(f"{self.side} UArm response buffer overflow")
+        if self.stop_event.is_set():
+            raise _StopRequested(f"{self.side} serial acquisition stopped")
+        raise TimeoutError(
+            f"{self.side} UArm servo {expected_servo:03d}: "
+            f"no complete matching reply within {self.serial_timeout:g}s"
+        )
 
     def read_angles(self):
         angles = []
         for index in range(NUM_SERVOS):
             response = self.send_command(f"#{index:03d}PRAD!")
-            match = re.search(rf"#{index:03d}P(\d{{4}})", response)
-            if match is None:
+            match = ANGLE_FRAME_RE.fullmatch(response)
+            if match is None or int(match.group(1)) != index:
                 raise ValueError(
                     f"{self.side} UArm servo {index:03d}: invalid response {response!r}"
                 )
-            pwm = int(match.group(1))
+            pwm = int(match.group(2))
             if not PWM_MIN <= pwm <= PWM_MAX:
                 raise ValueError(f"{self.side} servo {index:03d}: PWM out of range: {pwm}")
             angles.append((pwm - PWM_MIN) / (PWM_MAX - PWM_MIN) * ANGLE_RANGE_DEG)
@@ -137,12 +241,21 @@ class SerialLeader:
         except Empty:
             return None
 
-    def _publish(self, offsets):
+    def _publish(self, offsets, captured_at=None):
+        offsets = np.asarray(offsets, dtype=np.float64).copy()
+        if offsets.shape != (NUM_SERVOS,) or not np.isfinite(offsets).all():
+            raise ValueError(f"{self.side} UArm produced invalid calibrated offsets")
+        captured_at = time.monotonic() if captured_at is None else float(captured_at)
+        if not np.isfinite(captured_at):
+            raise ValueError(f"{self.side} UArm produced an invalid capture time")
+        offsets.setflags(write=False)
+        self._sequence += 1
+        sample = LeaderSample(offsets, captured_at, self._sequence)
         try:
-            self.samples.put_nowait(offsets)
-        except Exception:
+            self.samples.put_nowait(sample)
+        except Full:
             self.latest()
-            self.samples.put_nowait(offsets)
+            self.samples.put_nowait(sample)
 
     def _loop(self):
         try:
@@ -161,27 +274,50 @@ class SerialLeader:
                     self.calibration_ready.set()
                     print(f"[INFO] {self.side}: calibration sample ready")
                 else:
+                    # Conservatively age the entire frame from its oldest joint.
+                    captured_at = time.monotonic()
                     offsets = np.radians(self.read_angles() - self.zero_angles)
                     if not np.isfinite(offsets).all():
                         raise ValueError(f"{self.side} UArm produced non-finite offsets")
-                    self._publish(offsets)
-                    if self.debug_angles:
+                    self._publish(offsets, captured_at=captured_at)
+                    if self.debug_angles and time.monotonic() - self._last_debug >= 1.0:
+                        self._last_debug = time.monotonic()
                         values = " ".join(f"{v:+.1f}" for v in np.degrees(offsets))
                         print(f"[ANGLES] {self.side} (deg): {values}")
                 self.stop_event.wait(max(0.0, 1.0 / self.rate - (time.monotonic() - tick)))
+        except _StopRequested:
+            pass
         except Exception as exc:
+            if (self._cancel_requested and self.stop_event.is_set()
+                    and isinstance(exc, (OSError, serial.SerialException))):
+                # Only close()-initiated I/O cancellation is expected here.
+                # A shared stop event alone must not hide an acquisition fault.
+                return
             self.errors.put((self.side, exc))
             self.stop_event.set()
 
     def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        self.stop_event.set()
+        if self.ser is None:
+            return
+        # Cancel before joining so a pending read/write does not delay shutdown.
+        self._cancel_requested = True
+        for method_name in ("cancel_read", "cancel_write"):
+            try:
+                getattr(self.ser, method_name)()
+            except (AttributeError, OSError, serial.SerialException) as exc:
+                print(f"[WARN] {self.side} {method_name}: {exc}", file=sys.stderr)
         if self.thread.ident is not None:
-            self.thread.join(timeout=2.0)
-            if self.thread.is_alive():
-                self.ser.cancel_read()
-                self.ser.cancel_write()
-                self.thread.join(timeout=1.0)
+            self.thread.join(timeout=0.5)
         if self.ser.is_open:
             self.ser.close()
+        if self.thread.is_alive():
+            self.thread.join(timeout=0.5)
+            if self.thread.is_alive():
+                print(f"[WARN] {self.side} UArm thread did not stop", file=sys.stderr)
 
 
 class ArmMapping:
@@ -213,19 +349,27 @@ class ArmMapping:
         offsets = np.asarray(offsets, dtype=np.float64)
         if offsets.shape != (8,) or not np.isfinite(offsets).all():
             raise ValueError("Expected eight finite calibrated UArm offsets")
+        target = self.convert_joints(offsets)
+        return target, self.update_trigger(offsets[7])
+
+    def convert_joints(self, offsets):
+        offsets = np.asarray(offsets, dtype=np.float64)
+        if offsets.shape != (8,) or not np.isfinite(offsets).all():
+            raise ValueError("Expected eight finite calibrated UArm offsets")
         joint_offsets = np.clip(offsets[:7] * JOINT_SIGNS,
                                 -self.max_offset, self.max_offset)
-        if not self.pressed and offsets[7] <= TRIGGER_PRESS_ANGLE:
+        return np.clip(self.initial + joint_offsets, self.q_min, self.q_max)
+
+    def update_trigger(self, trigger_offset):
+        if not np.isfinite(trigger_offset):
+            raise ValueError("Trigger offset must be finite")
+        if not self.pressed and trigger_offset <= TRIGGER_PRESS_ANGLE:
             self.closed = not self.closed
             self.pressed = True
-            gripper_edge = True
-        elif self.pressed and offsets[7] >= TRIGGER_RELEASE_ANGLE:
+            return True
+        if self.pressed and trigger_offset >= TRIGGER_RELEASE_ANGLE:
             self.pressed = False
-            gripper_edge = False
-        else:
-            gripper_edge = False
-        target = np.clip(self.initial + joint_offsets, self.q_min, self.q_max)
-        return target, gripper_edge
+        return False
 
 
 class DualRealTeleoperator:
@@ -236,24 +380,58 @@ class DualRealTeleoperator:
                  rate=50.0, max_joint_offset=MAX_JOINT_OFFSET,
                  max_joint_velocity=DEFAULT_MAX_JOINT_VELOCITY,
                  max_joint_acceleration=DEFAULT_MAX_JOINT_ACCELERATION,
-                 grippers=True, init_grippers=False, debug_angles=False, rdk=None):
-        if left_robot_sn == right_robot_sn:
+                 grippers=True, init_grippers=False, debug_angles=False, rdk=None, *,
+                 leader_rate=50.0, serial_timeout=0.025, sample_timeout=0.25,
+                 first_sample_timeout=2.0, max_sample_skew=0.1,
+                 start_tolerance=0.05, max_joint_step=0.35, stop_event=None,
+                 left_tool_name=None, right_tool_name=None):
+        _require_linux()
+        for label, value in (("left_robot_sn", left_robot_sn),
+                             ("right_robot_sn", right_robot_sn),
+                             ("left_port", left_port), ("right_port", right_port)):
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"{label.replace('_', '-')} must not be empty")
+        if left_robot_sn.strip() == right_robot_sn.strip():
             raise ValueError("Left and right robot serial numbers must differ")
         if Path(left_port).resolve() == Path(right_port).resolve():
             raise ValueError("Left and right UArms require different serial ports")
-        if grippers and (not left_gripper_name or not right_gripper_name):
+        if grippers and (not left_gripper_name or not left_gripper_name.strip()
+                         or not right_gripper_name or not right_gripper_name.strip()):
             raise ValueError(
                 "Both full Flexiv Elements device names are required when "
                 "gripper control is enabled"
             )
-        self.stop_event = Event()
+        if init_grippers and not grippers:
+            raise ValueError("--init-grippers cannot be combined with --no-grippers")
+        for name in (left_tool_name, right_tool_name):
+            if name is not None and not name.strip():
+                raise ValueError("Tool names must not be empty")
+        _validate_options(
+            rate=rate, leader_rate=leader_rate, serial_timeout=serial_timeout,
+            sample_timeout=sample_timeout, first_sample_timeout=first_sample_timeout,
+            max_sample_skew=max_sample_skew, start_tolerance=start_tolerance,
+            max_joint_step=max_joint_step, max_joint_offset=max_joint_offset,
+            max_joint_velocity=max_joint_velocity,
+            max_joint_acceleration=max_joint_acceleration,
+        )
+        if 1.0 / leader_rate >= sample_timeout:
+            raise ValueError("1 / --leader-rate must be less than --sample-timeout")
+        self.stop_event = Event() if stop_event is None else stop_event
         self.errors = Queue()
+        self._closed = False
+        self._warnings = {}
+        self._stdin_buffer = ""
+        self._stdin_eof = False
+        self._start_confirmed_at = None
+        self._start_samples = {}
         self.robots = {}
         self.leaders = {}
         self.grippers = {}
         self.tools = {}
         self.gripper_params = {}
         self.mappings = {}
+        self._trigger_sequences = {}
+        self._pending_gripper_targets = {side: [] for side in SIDES}
         self.joint_limits = {}
         self.max_vel = {}
         self.control_modes = set()
@@ -261,31 +439,33 @@ class DualRealTeleoperator:
         self.grippers_enabled = grippers
         self.init_grippers = init_grippers
         self.gripper_names = dict(left=left_gripper_name, right=right_gripper_name)
+        self.tool_names = dict(left=left_tool_name or left_gripper_name,
+                               right=right_tool_name or right_gripper_name)
         self.rate = float(rate)
+        self.leader_rate = float(leader_rate)
+        self.serial_timeout = float(serial_timeout)
+        self.sample_timeout = float(sample_timeout)
+        self.first_sample_timeout = float(first_sample_timeout)
+        self.max_sample_skew = float(max_sample_skew)
+        self.start_tolerance = float(start_tolerance)
+        self.max_joint_step = float(max_joint_step)
         self.max_joint_offset = max_joint_offset
         self.max_joint_velocity = float(max_joint_velocity)
         self.max_joint_acceleration = float(max_joint_acceleration)
         self.debug_angles = debug_angles
-        if not np.isfinite(self.rate) or self.rate <= 0 or self.rate > 100:
-            raise ValueError("--rate must be finite and in [0.1, 100] Hz")
-        if not np.isfinite(self.max_joint_offset) or self.max_joint_offset <= 0:
-            raise ValueError("--max-joint-offset must be finite and positive")
-        if (not np.isfinite(self.max_joint_velocity) or self.max_joint_velocity <= 0
-                or not np.isfinite(self.max_joint_acceleration)
-                or self.max_joint_acceleration <= 0):
-            raise ValueError("Joint velocity and acceleration limits must be finite and positive")
         self.max_acc = [self.max_joint_acceleration] * 7
         self.rdk = rdk
         try:
+            self._ensure_running()
             if self.rdk is None:
                 self.rdk = load_flexiv_rdk()
             for side, sn in zip(SIDES, (left_robot_sn, right_robot_sn)):
+                self._ensure_running()
                 self.robots[side] = self.rdk.Robot(sn)
-            for side, port in zip(SIDES, (left_port, right_port)):
-                self.leaders[side] = SerialLeader(
-                    side, port, self.rate, self.stop_event, self.errors, debug_angles
-                )
+                self._ensure_running()
+            # Do every read-only robot check before opening/unlocking either UArm.
             for side, robot in self.robots.items():
+                self._ensure_running()
                 if robot.fault():
                     raise RuntimeError(f"{side} robot reports a fault; no recovery was attempted")
                 if not robot.operational():
@@ -319,29 +499,66 @@ class DualRealTeleoperator:
                     raise ValueError(f"{side} robot must report seven finite joint positions")
                 if np.any(q < limits["q_min"]) or np.any(q > limits["q_max"]):
                     raise ValueError(f"{side} robot state is outside the Rizon4 hard limits")
-        except Exception:
+            for side, port in zip(SIDES, (left_port, right_port)):
+                self._ensure_running()
+                self.leaders[side] = SerialLeader(
+                    side, port, self.leader_rate, self.stop_event, self.errors,
+                    debug_angles, serial_timeout=self.serial_timeout,
+                )
+                self._ensure_running()
+                print(f"[INFO] {side}: UArm {Path(port).resolve()}")
+        except BaseException:
             self.close()
             raise
 
     def start_serial_threads(self):
         for leader in self.leaders.values():
+            self._ensure_running()
             leader.thread.start()
 
     def calibrate_leaders(self):
         for leader in self.leaders.values():
             leader.request_calibration()
 
+    def _read_terminal_lines(self, timeout):
+        ready, _, _ = select.select([sys.stdin], [], [], timeout)
+        if not ready:
+            return []
+        try:
+            fd = sys.stdin.fileno()
+        except (AttributeError, OSError, ValueError):
+            # In-memory streams used by callers/tests have no blocking OS read.
+            data = sys.stdin.readline()
+        else:
+            # Unlike readline(), this cannot wait for a missing newline on a pipe.
+            data = os.read(fd, 4096).decode("utf-8", errors="replace")
+        if not data:
+            self._stdin_eof = True
+            return []
+        self._stdin_buffer += data
+        lines = self._stdin_buffer.split("\n")
+        self._stdin_buffer = lines.pop()
+        return lines
+
+    def _poll_exit(self):
+        lines = self._read_terminal_lines(0.0)
+        if self._stdin_eof or any(line.strip().lower() in {"q", "quit"} for line in lines):
+            self.stop_event.set()
+        return self.stop_event.is_set()
+
     def wait_for_key(self, prompt):
         print(prompt, flush=True)
         while not self.stop_event.is_set():
             self._raise_worker_error()
-            ready, _, _ = select.select([sys.stdin], [], [], 0.1)
-            if ready:
-                line = sys.stdin.readline()
-                if not line or line.strip().lower() in {"q", "quit"}:
-                    return False
-                if not line.strip():
-                    return True
+            self._check_robot_states()
+            lines = self._read_terminal_lines(0.1)
+            if self._stdin_eof or any(
+                    line.strip().lower() in {"q", "quit"} for line in lines):
+                self.stop_event.set()
+                break
+            if any(not line.strip() for line in lines):
+                self._ensure_running()
+                return True
         self._raise_worker_error()
         return False
 
@@ -352,43 +569,201 @@ class DualRealTeleoperator:
             return
         raise RuntimeError(f"{side} UArm serial acquisition failed: {exc}") from exc
 
+    def _ensure_running(self):
+        self._raise_worker_error()
+        if self.stop_event.is_set():
+            raise _StopRequested("Teleoperation stop requested")
+
+    def _warn_limited(self, key, message, interval=1.0):
+        now = time.monotonic()
+        if now - self._warnings.get(key, float("-inf")) >= interval:
+            self._warnings[key] = now
+            print(f"[WARN] {message}", file=sys.stderr)
+
+    def _call_sdk(self, label, method, *args):
+        self._poll_exit()
+        self._ensure_running()
+        started = time.monotonic()
+        try:
+            result = method(*args)
+        finally:
+            elapsed = time.monotonic() - started
+            if elapsed > 1.0 / self.rate:
+                self._warn_limited(
+                    label, f"{label} took {elapsed:.3f}s; SDK calls are synchronous "
+                    "and this loop is not hard real-time",
+                )
+        # Signals may set the shared event while a blocking SDK call is running.
+        self._poll_exit()
+        self._ensure_running()
+        return result
+
+    def _check_robot_states(self, expected_mode=None):
+        for side, robot in self.robots.items():
+            self._ensure_running()
+            mode = expected_mode
+            if mode is None:
+                mode = (self.rdk.Mode.NRT_JOINT_POSITION if side in self.control_modes
+                        else self.rdk.Mode.IDLE)
+            if robot.fault() or not robot.operational() or robot.mode() != mode:
+                raise RuntimeError(f"{side} robot fault, operational state or mode lost")
+            self._ensure_running()
+
     def _wait_for_calibration(self):
+        deadline = time.monotonic() + self.first_sample_timeout
         while not self.stop_event.is_set():
-            self._raise_worker_error()
+            self._poll_exit()
+            self._ensure_running()
+            self._check_robot_states(self.rdk.Mode.IDLE)
             if all(item.calibration_ready.is_set() for item in self.leaders.values()):
                 # Commit both references together only after both serial reads succeeded.
                 for leader in self.leaders.values():
                     leader.commit_calibration()
                 return
-            time.sleep(0.02)
-        self._raise_worker_error()
-        raise RuntimeError("Stopped before both UArms calibrated")
+            if time.monotonic() >= deadline:
+                raise TimeoutError("Timed out waiting for both UArm calibration frames")
+            self.stop_event.wait(min(0.01, max(0.0, deadline - time.monotonic())))
+        self._ensure_running()
+
+    def _validate_sample(self, side, sample, previous=None, now=None):
+        if not isinstance(sample, LeaderSample):
+            raise ValueError(f"{side} acquisition did not return a LeaderSample")
+        offsets = np.asarray(sample.offsets, dtype=np.float64)
+        if offsets.shape != (NUM_SERVOS,) or not np.isfinite(offsets).all():
+            raise ValueError(f"{side} sample must contain eight finite offsets")
+        if (not isinstance(sample.sequence, (int, np.integer))
+                or isinstance(sample.sequence, (bool, np.bool_)) or sample.sequence <= 0
+                or not np.isfinite(sample.captured_at)):
+            raise ValueError(f"{side} sample has invalid sequence or capture time")
+        now = time.monotonic() if now is None else now
+        age = now - sample.captured_at
+        if age < 0:
+            raise ValueError(f"{side} sample capture time is in the future")
+        if age > self.sample_timeout:
+            raise TimeoutError(
+                f"{side} leader sample expired: age={age:.3f}s, "
+                f"limit={self.sample_timeout:g}s; restart and recalibrate"
+            )
+        if previous is not None:
+            if (sample.sequence < previous.sequence
+                    or sample.captured_at < previous.captured_at):
+                raise ValueError(f"{side} leader sample sequence/time moved backwards")
+            if sample.sequence == previous.sequence:
+                if (sample.captured_at != previous.captured_at
+                        or not np.array_equal(offsets, previous.offsets)):
+                    raise ValueError(f"{side} leader changed an existing sample")
+            elif np.max(np.abs(offsets[:7] - previous.offsets[:7])) > self.max_joint_step:
+                raise ValueError(
+                    f"{side} leader joint offset jumped by more than "
+                    f"{self.max_joint_step:g} rad between accepted frames"
+                )
+
+    def _validate_samples(self, samples, previous=None):
+        now = time.monotonic()
+        for side in SIDES:
+            if samples.get(side) is None:
+                raise RuntimeError(f"Missing {side} leader sample")
+            self._validate_sample(side, samples[side],
+                                  None if previous is None else previous.get(side), now)
+        skew = abs(samples["left"].captured_at - samples["right"].captured_at)
+        if skew > self.max_sample_skew:
+            raise TimeoutError(
+                f"Leader sample time skew {skew:.3f}s exceeds "
+                f"{self.max_sample_skew:g}s; restart and recalibrate"
+            )
+
+    def _validate_start_position(self, samples):
+        for side, sample in samples.items():
+            if np.any(np.abs(sample.offsets[:7]) > self.start_tolerance):
+                raise RuntimeError(
+                    f"{side} UArm moved away from calibration zero by more than "
+                    f"{self.start_tolerance:g} rad; restart and recalibrate"
+                )
+            if sample.offsets[7] < TRIGGER_RELEASE_ANGLE:
+                raise RuntimeError(f"{side} trigger must be released before starting")
+
+    def _refresh_samples(self, latest):
+        for side, leader in self.leaders.items():
+            sample = leader.latest()
+            if sample is not None:
+                latest[side] = sample
+
+    def _accept_refreshed_samples(self, latest, previous):
+        self._refresh_samples(latest)
+        self._validate_samples(latest, previous)
+        for side in SIDES:
+            sample = latest[side]
+            if self.mappings and sample.sequence > self._trigger_sequences.get(side, 0):
+                if self.mappings[side].update_trigger(sample.offsets[7]):
+                    if self.grippers_enabled:
+                        self._pending_gripper_targets[side].append(
+                            self.mappings[side].closed
+                        )
+                self._trigger_sequences[side] = sample.sequence
+        return latest.copy()
+
+    def _wait_for_start_samples(self):
+        started = time.monotonic()
+        confirmed_at = (started if self._start_confirmed_at is None
+                        else self._start_confirmed_at)
+        deadline = started + self.first_sample_timeout
+        latest = {}
+        while not self.stop_event.is_set():
+            self._poll_exit()
+            self._ensure_running()
+            # Robot health is checked even when neither leader has a first frame.
+            self._check_robot_states(self.rdk.Mode.IDLE)
+            for side, leader in self.leaders.items():
+                sample = leader.latest()
+                if sample is None:
+                    continue
+                if not isinstance(sample, LeaderSample):
+                    raise ValueError(f"{side} acquisition did not return a LeaderSample")
+                if sample.captured_at < confirmed_at:
+                    continue
+                self._validate_sample(side, sample, latest.get(side))
+                latest[side] = sample
+            if all(side in latest for side in SIDES):
+                self._validate_samples(latest)
+                self._validate_start_position(latest)
+                return latest
+            if time.monotonic() >= deadline:
+                missing = ", ".join(side for side in SIDES if side not in latest)
+                raise TimeoutError(f"Timed out waiting for fresh start samples: {missing}")
+            self.stop_event.wait(min(0.005, max(0.0, deadline - time.monotonic())))
+        self._ensure_running()
 
     def _arm_after_confirmation(self):
-        self._raise_worker_error()
-        for side, robot in self.robots.items():
-            if (robot.fault() or not robot.operational()
-                    or robot.mode() != self.rdk.Mode.IDLE):
-                raise RuntimeError(f"{side} robot became unavailable before start")
-            baseline = np.asarray(robot.states().q, dtype=np.float64)
-            if baseline.shape != (7,) or not np.isfinite(baseline).all():
-                raise ValueError(f"{side} robot returned invalid baseline joint positions")
-            limits = self.joint_limits[side]
-            self.mappings[side] = ArmMapping(
-                baseline,
-                max_offset=self.max_joint_offset,
-                q_min=limits["q_min"],
-                q_max=limits["q_max"],
-            )
-        # Gripper/tool configuration is deliberately deferred until confirmation.
+        self._ensure_running()
+        self._check_robot_states(self.rdk.Mode.IDLE)
+        # Finish potentially slow gripper/tool setup in IDLE before final confirmation.
         if self.grippers_enabled:
             for side, robot in self.robots.items():
+                self._ensure_running()
                 self.grippers[side] = self.rdk.Gripper(robot)
+                self._ensure_running()
                 self.tools[side] = self.rdk.Tool(robot)
                 name = self.gripper_names[side]
-                self.grippers[side].Enable(name)
-                self.tools[side].Switch(name)
-                params = self.grippers[side].params()
+                params = self._call_sdk(f"{side} Gripper.params", self.grippers[side].params)
+                enabled_name = params.name
+                if not isinstance(enabled_name, str):
+                    raise ValueError(f"{side} gripper returned an invalid device name")
+                if enabled_name and enabled_name != name:
+                    raise RuntimeError(
+                        f"{side} gripper {enabled_name!r} is already enabled; requested "
+                        f"{name!r}. Select the device manually; no Disable was attempted"
+                    )
+                if not enabled_name:
+                    self._call_sdk(f"{side} Gripper.Enable",
+                                   self.grippers[side].Enable, name)
+                    params = self._call_sdk(
+                        f"{side} Gripper.params", self.grippers[side].params
+                    )
+                    if params.name != name:
+                        raise RuntimeError(f"{side} enabled gripper name does not match {name!r}")
+                self._check_robot_states(self.rdk.Mode.IDLE)
+                self._call_sdk(f"{side} Tool.Switch", self.tools[side].Switch,
+                               self.tool_names[side])
                 values = {attr: float(getattr(params, attr)) for attr in
                           ("min_width", "max_width", "min_vel", "max_vel",
                            "min_force", "max_force")}
@@ -400,57 +775,195 @@ class DualRealTeleoperator:
                         or values["min_force"] > values["max_force"]):
                     raise ValueError(f"{side} gripper returned invalid parameters")
                 self.gripper_params[side] = values
+                print(f"[INFO] {side}: gripper={name!r}, tool={self.tool_names[side]!r}")
                 if self.init_grippers:
+                    self._ensure_running()
                     self.commanded_grippers.add(side)
-                    self.grippers[side].Init()
+                    self._call_sdk(f"{side} Gripper.Init", self.grippers[side].Init)
                     if not self.wait_for_key(
                             f"{side} GN01 initialization was requested. Wait for it to finish, "
                             "then press Enter; q aborts."):
-                        raise RuntimeError("Aborted during gripper initialization")
+                        raise _StopRequested("Aborted during gripper initialization")
+        if not self.wait_for_key(
+                "Setup is complete. Keep both UArms at their calibrated zero and release "
+                "both triggers. Verify the workspace, then press Enter to capture fresh "
+                "leader samples and robot baselines and start; q aborts."):
+            raise _StopRequested("Aborted before final start confirmation")
+        self._start_confirmed_at = time.monotonic()
+        latest = dict(self._wait_for_start_samples())
+        self._validate_samples(latest)
+        self._validate_start_position(latest)
         for side, robot in self.robots.items():
-            robot.SwitchMode(self.rdk.Mode.NRT_JOINT_POSITION)
+            self._check_robot_states(self.rdk.Mode.IDLE)
+            baseline = np.asarray(
+                self._call_sdk(f"{side} Robot.states", robot.states).q, dtype=np.float64
+            )
+            if baseline.shape != (7,) or not np.isfinite(baseline).all():
+                raise ValueError(f"{side} robot returned invalid baseline joint positions")
+            limits = self.joint_limits[side]
+            self.mappings[side] = ArmMapping(
+                baseline, max_offset=self.max_joint_offset,
+                q_min=limits["q_min"], q_max=limits["q_max"],
+            )
+        previous = latest.copy()
+        self._trigger_sequences = {side: latest[side].sequence for side in SIDES}
+        self._pending_gripper_targets = {side: [] for side in SIDES}
+        for side, robot in self.robots.items():
+            self._poll_exit()
+            self._ensure_running()
+            previous = self._accept_refreshed_samples(latest, previous)
+            self._validate_start_position(latest)
+            self._check_robot_states()
+            # Register before calling: SwitchMode may change mode and then fail.
             self.control_modes.add(side)
+            self._call_sdk(f"{side} Robot.SwitchMode", robot.SwitchMode,
+                           self.rdk.Mode.NRT_JOINT_POSITION)
             if robot.mode() != self.rdk.Mode.NRT_JOINT_POSITION:
                 raise RuntimeError(f"{side} robot did not enter NRT joint-position mode")
+            self._ensure_running()
+            previous = latest.copy()
+        self._refresh_samples(latest)
+        self._validate_samples(latest, previous)
+        self._validate_start_position(latest)
+        self._start_samples = latest
 
-    def _command_gripper(self, side):
+    def _command_gripper(self, side, closed=None):
+        self._ensure_running()
         gripper = self.grippers[side]
         params = self.gripper_params[side]
-        width = params["min_width"] if self.mappings[side].closed else params["max_width"]
+        closed = self.mappings[side].closed if closed is None else closed
+        width = params["min_width"] if closed else params["max_width"]
         velocity = min(max(GRIPPER_VELOCITY, params["min_vel"]), params["max_vel"])
         force = min(max(GRIPPER_FORCE, params["min_force"]), params["max_force"])
         self.commanded_grippers.add(side)
-        gripper.Move(width, velocity, force)
+        self._call_sdk(f"{side} Gripper.Move", gripper.Move, width, velocity, force)
+
+    def _assert_control_ready(self, latest, previous, *, refresh=True):
+        self._poll_exit()
+        self._ensure_running()
+        if refresh:
+            previous = self._accept_refreshed_samples(latest, previous)
+        else:
+            self._validate_samples(latest, previous)
+        self._check_robot_states(self.rdk.Mode.NRT_JOINT_POSITION)
+        if refresh:
+            return self._accept_refreshed_samples(latest, previous)
+        self._validate_samples(latest, previous)
+        return previous
+
+    def _warn_mapping_limits(self, side, offsets, target):
+        mapping = self.mappings[side]
+        raw = offsets[:7] * JOINT_SIGNS
+        if (np.any(np.abs(raw) > mapping.max_offset)
+                or not np.allclose(mapping.initial + raw, target, rtol=0, atol=1e-12)):
+            self._warn_limited(
+                f"{side}-limits",
+                f"{side} joint target clipped by offset/absolute joint limits",
+            )
+
+    def _validate_first_target(self, side, target):
+        current = np.asarray(
+            self._call_sdk(f"{side} Robot.states", self.robots[side].states).q,
+            dtype=np.float64,
+        )
+        if current.shape != (7,) or not np.isfinite(current).all():
+            raise ValueError(f"{side} robot returned invalid current joint positions")
+        if np.any(np.abs(target - current) > self.start_tolerance):
+            raise RuntimeError(
+                f"{side} first target differs from the current robot position by more "
+                f"than {self.start_tolerance:g} rad; restart and recalibrate"
+            )
+
+    def _wait_control_period(self, deadline, latest):
+        previous = latest.copy()
+        while time.monotonic() < deadline:
+            self._poll_exit()
+            self._ensure_running()
+            self._check_robot_states(self.rdk.Mode.NRT_JOINT_POSITION)
+            previous = self._accept_refreshed_samples(latest, previous)
+            self.stop_event.wait(min(0.02, max(0.0, deadline - time.monotonic())))
+        return previous
 
     def run_control(self):
         self._arm_after_confirmation()
-        latest = {side: None for side in SIDES}
+        latest = self._start_samples.copy()
+        previous = latest.copy()
         period = 1.0 / self.rate
+        first_command = True
+        report_at = time.monotonic()
+        report_sequences = {side: latest[side].sequence for side in SIDES}
+        ticks = overruns = 0
+        print("[INFO] Teleoperation running. Type q then Enter to stop. "
+              "Samples may be reused only while fresh; SDK stop completion has no deadline.")
         while not self.stop_event.is_set():
             tick = time.monotonic()
-            self._raise_worker_error()
+            self._poll_exit()
+            self._ensure_running()
+            self._check_robot_states(self.rdk.Mode.NRT_JOINT_POSITION)
+            self._refresh_samples(latest)
+            self._validate_samples(latest, previous)
+            if first_command:
+                self._validate_start_position(latest)
             targets = {}
-            for side, leader in self.leaders.items():
-                sample = leader.latest()
-                if sample is not None:
-                    latest[side] = sample
-            if all(latest[side] is not None for side in SIDES):
+            # Validate both targets before either arm receives a command.
+            for side in SIDES:
+                target = self.mappings[side].convert_joints(latest[side].offsets)
+                if target.shape != (7,) or not np.isfinite(target).all():
+                    raise ValueError(f"{side} computed an invalid joint target")
+                if first_command and np.any(
+                        np.abs(target - self.mappings[side].initial) > self.start_tolerance):
+                    raise ValueError(f"{side} first target is too far from its live baseline")
+                targets[side] = target
+                self._warn_mapping_limits(side, latest[side].offsets, target)
+                if latest[side].sequence > self._trigger_sequences.get(side, 0):
+                    if self.mappings[side].update_trigger(latest[side].offsets[7]):
+                        if self.grippers_enabled:
+                            self._pending_gripper_targets[side].append(
+                                self.mappings[side].closed
+                            )
+                    self._trigger_sequences[side] = latest[side].sequence
+            if first_command:
                 for side in SIDES:
-                    if (self.robots[side].fault() or not self.robots[side].operational()
-                            or self.robots[side].mode() != self.rdk.Mode.NRT_JOINT_POSITION):
-                        raise RuntimeError(f"{side} robot fault or operational state lost")
-                for side in SIDES:
-                    target, gripper_edge = self.mappings[side].convert(latest[side])
-                    if target.shape != (7,) or not np.isfinite(target).all():
-                        raise ValueError(f"{side} computed an invalid joint target")
-                    targets[side] = target
-                    if gripper_edge and self.grippers_enabled:
-                        self._command_gripper(side)
-                for side in SIDES:
-                    self.robots[side].SendJointPosition(
-                        targets[side].tolist(), ZERO_VEL, self.max_vel[side], self.max_acc
-                    )
-            self.stop_event.wait(max(0.0, period - (time.monotonic() - tick)))
+                    self._validate_first_target(side, targets[side])
+            previous = latest.copy()
+            for side in SIDES:
+                previous = self._assert_control_ready(latest, previous, refresh=False)
+                if first_command:
+                    self._validate_first_target(side, targets[side])
+                    previous = self._assert_control_ready(latest, previous, refresh=False)
+                self._call_sdk(
+                    f"{side} Robot.SendJointPosition",
+                    self.robots[side].SendJointPosition,
+                    targets[side].tolist(), ZERO_VEL, self.max_vel[side], self.max_acc,
+                )
+            previous = self._assert_control_ready(latest, previous)
+            # Keep all SDK calls in this thread; their thread safety is not assumed.
+            for side in SIDES:
+                while self._pending_gripper_targets[side] and self.grippers_enabled:
+                    closed = self._pending_gripper_targets[side].pop(0)
+                    self._command_gripper(side, closed=closed)
+                    previous = self._assert_control_ready(latest, previous)
+            first_command = False
+            elapsed = time.monotonic() - tick
+            ticks += 1
+            if elapsed > period:
+                overruns += 1
+                self._warn_limited(
+                    "overrun", f"Control work took {elapsed:.3f}s "
+                    f"(budget {period:.3f}s); inspect SDK/serial latency",
+                )
+            now = time.monotonic()
+            if now - report_at >= 5.0:
+                interval = now - report_at
+                details = ", ".join(
+                    f"{side}: leader={(latest[side].sequence - report_sequences[side]) / interval:.1f}"
+                    f"Hz age={now - latest[side].captured_at:.3f}s" for side in SIDES
+                )
+                print(f"[STATS] control={ticks / interval:.1f}Hz overruns={overruns}; {details}")
+                report_sequences = {side: latest[side].sequence for side in SIDES}
+                report_at, ticks, overruns = now, 0, 0
+            previous = self._wait_control_period(tick + period, latest)
+        self._raise_worker_error()
 
     def run(self):
         try:
@@ -463,38 +976,43 @@ class DualRealTeleoperator:
                 "will not enable or recover robots."
             )
             print("Position both UArms, release both triggers, then hold still.")
-            if not self.wait_for_key("Press Enter to calibrate both UArms; q aborts."):
-                return
-            self.calibrate_leaders()
-            self._wait_for_calibration()
-            if not self.wait_for_key(
-                    "Both UArms are calibrated. Verify the workspace, then press Enter "
-                    "to capture live baselines and start; q aborts."):
-                return
-            self.run_control()
-        except KeyboardInterrupt:
+            if self.wait_for_key("Press Enter to calibrate both UArms; q aborts."):
+                self.calibrate_leaders()
+                self._wait_for_calibration()
+                self.run_control()
+        except _StopRequested:
             pass
+        except KeyboardInterrupt:
+            self.stop_event.set()
         finally:
             self.close()
         self._raise_worker_error()
 
     def close(self):
         self.stop_event.set()
+        if self._closed:
+            return
+        self._closed = True
+        # Stop is blocking in RDK 1.9.4.1. Try each controlled robot before gripper
+        # cleanup, but a hung native Stop cannot be given a Python deadline here.
+        for side, robot in self.robots.items():
+            if side not in self.control_modes:
+                continue
+            try:
+                started = time.monotonic()
+                robot.Stop()
+                elapsed = time.monotonic() - started
+                if elapsed > 1.0 / self.rate:
+                    print(f"[INFO] {side} Robot.Stop completed in {elapsed:.3f}s")
+            except Exception as exc:
+                print(f"[WARN] {side} best-effort Robot.Stop failed: {exc}", file=sys.stderr)
         for side, gripper in self.grippers.items():
             if side not in self.commanded_grippers:
                 continue
             try:
                 gripper.Stop()
             except Exception as exc:
-                print(f"[WARN] Best-effort gripper stop failed: {exc}", file=sys.stderr)
-        for side, robot in self.robots.items():
-            if side not in self.control_modes:
-                continue
-            try:
-                if robot.mode() == self.rdk.Mode.NRT_JOINT_POSITION:
-                    robot.Stop()
-            except Exception as exc:
-                print(f"[WARN] Best-effort robot stop failed: {exc}", file=sys.stderr)
+                print(f"[WARN] {side} best-effort Gripper.Stop failed: {exc}", file=sys.stderr)
         for leader in self.leaders.values():
             try:
                 leader.close()
@@ -519,7 +1037,26 @@ def parse_args(argv=None):
                         help="Exact left device name from Flexiv Elements > Settings > Device")
     parser.add_argument("--right-gripper-name",
                         help="Exact right device name from Flexiv Elements > Settings > Device")
-    parser.add_argument("--rate", type=float, default=50.0)
+    parser.add_argument("--left-tool-name",
+                        help="Left configured tool name (defaults to the gripper device name)")
+    parser.add_argument("--right-tool-name",
+                        help="Right configured tool name (defaults to the gripper device name)")
+    parser.add_argument("--rate", type=float, default=50.0,
+                        help="Joint target dispatch frequency, in [0.1, 100] Hz")
+    parser.add_argument("--leader-rate", type=float, default=50.0,
+                        help="Requested full-frame acquisition frequency, in [0.1, 100] Hz")
+    parser.add_argument("--serial-timeout", type=float, default=0.025,
+                        help="Deadline for each individual servo query, in seconds")
+    parser.add_argument("--sample-timeout", type=float, default=0.25,
+                        help="Maximum sample age measured from its first joint read, in seconds")
+    parser.add_argument("--first-sample-timeout", type=float, default=2.0,
+                        help="Deadline for calibration/fresh startup frames, in seconds")
+    parser.add_argument("--max-sample-skew", type=float, default=0.1,
+                        help="Maximum left/right frame capture-time difference, in seconds")
+    parser.add_argument("--start-tolerance", type=float, default=0.05,
+                        help="Maximum startup displacement from calibrated leader zero, in rad")
+    parser.add_argument("--max-joint-step", type=float, default=0.35,
+                        help="Maximum joint offset change between accepted new frames, in rad")
     parser.add_argument("--max-joint-offset", type=float, default=MAX_JOINT_OFFSET)
     parser.add_argument("--max-joint-velocity", type=float,
                         default=DEFAULT_MAX_JOINT_VELOCITY,
@@ -530,38 +1067,94 @@ def parse_args(argv=None):
     parser.add_argument("--no-grippers", action="store_true",
                         help="Disable default-on GN01 trigger control")
     parser.add_argument("--init-grippers", action="store_true",
-                        help="Deliberately call Gripper.Init after start confirmation")
+                        help="Deliberately call Gripper.Init before final start confirmation")
     parser.add_argument("--debug-angles", action="store_true")
     args = parser.parse_args(argv)
+    for name in ("left_robot_sn", "right_robot_sn", "left_port", "right_port"):
+        if not getattr(args, name).strip():
+            parser.error(f"--{name.replace('_', '-')} must not be empty")
+    if args.left_robot_sn.strip() == args.right_robot_sn.strip():
+        parser.error("left and right robot serial numbers must differ")
     if not args.no_grippers and (not args.left_gripper_name or not args.right_gripper_name):
         parser.error(
             "--left-gripper-name and --right-gripper-name are required unless "
             "--no-grippers is set"
         )
+    if args.init_grippers and args.no_grippers:
+        parser.error("--init-grippers cannot be combined with --no-grippers")
+    for name in ("left_gripper_name", "right_gripper_name", "left_tool_name",
+                 "right_tool_name"):
+        value = getattr(args, name)
+        if value is not None and not value.strip():
+            parser.error(f"--{name.replace('_', '-')} must not be empty")
+    try:
+        _validate_options(**{
+            name: getattr(args, name) for name in (
+                "rate", "leader_rate", "serial_timeout", "sample_timeout",
+                "first_sample_timeout", "max_sample_skew", "start_tolerance",
+                "max_joint_step", "max_joint_offset", "max_joint_velocity",
+                "max_joint_acceleration",
+            )
+        })
+    except ValueError as exc:
+        parser.error(str(exc))
+    if 1.0 / args.leader_rate >= args.sample_timeout:
+        parser.error("1 / --leader-rate must be less than --sample-timeout")
     return args
 
 
 def main(argv=None):
     args = parse_args(argv)
+    stop_event = Event()
+    handlers = {}
+    teleoperator = None
+
+    def request_stop(signum, frame):
+        stop_event.set()
+
     try:
-        DualRealTeleoperator(
+        for signum in (signal.SIGINT, signal.SIGTERM):
+            handlers[signum] = signal.signal(signum, request_stop)
+        teleoperator = DualRealTeleoperator(
             left_robot_sn=args.left_robot_sn,
             right_robot_sn=args.right_robot_sn,
             left_port=args.left_port,
             right_port=args.right_port,
             left_gripper_name=args.left_gripper_name,
             right_gripper_name=args.right_gripper_name,
+            left_tool_name=args.left_tool_name,
+            right_tool_name=args.right_tool_name,
             rate=args.rate,
+            leader_rate=args.leader_rate,
+            serial_timeout=args.serial_timeout,
+            sample_timeout=args.sample_timeout,
+            first_sample_timeout=args.first_sample_timeout,
+            max_sample_skew=args.max_sample_skew,
+            start_tolerance=args.start_tolerance,
+            max_joint_step=args.max_joint_step,
             max_joint_offset=args.max_joint_offset,
             max_joint_velocity=args.max_joint_velocity,
             max_joint_acceleration=args.max_joint_acceleration,
             grippers=not args.no_grippers,
             init_grippers=args.init_grippers,
             debug_angles=args.debug_angles,
-        ).run()
+            stop_event=stop_event,
+        )
+        teleoperator.run()
+    except _StopRequested:
+        pass
+    except KeyboardInterrupt:
+        stop_event.set()
     except Exception as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
+    finally:
+        try:
+            if teleoperator is not None:
+                teleoperator.close()
+        finally:
+            for signum, previous in handlers.items():
+                signal.signal(signum, previous)
     return 0
 
 
