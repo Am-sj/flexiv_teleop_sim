@@ -36,7 +36,11 @@ SERVO_QUERY_COMMANDS = tuple(
 
 SIDES = ("left", "right")
 AGENT_IDS = {"left": "flexiv_rizon4-0", "right": "flexiv_rizon4-1"}
-# List indices 0..6 correspond to URDF joint1..joint7. Adjust after hardware checks.
+# Radians, joint1..joint7. These are the default dual-arm preparation poses.
+INIT_ARM_QPOS = {
+    "left": [1.57, -0.6, 0.0, 1.8, 0.0, 0.8, 0.0],
+    "right": [1.57, -0.6, 0.0, 1.8, 0.0, 0.8, 0.0],
+}
 ARM_MAPPING = {
     "left": dict(
         servo_indices=[0, 1, 2, 3, 4, 5, 6],
@@ -49,6 +53,13 @@ ARM_MAPPING = {
         joint_scales=[1.] * 7,
     ),
 }
+
+
+def _arm_joint_indices(agent):
+    return np.array([
+        agent.robot.active_joints_map[name].active_index[0].item()
+        for name in agent.arm_joint_names
+    ], dtype=int)
 
 
 class TriggerState:
@@ -581,6 +592,10 @@ class SerialLeader:
                 return None
             return self._latest_arm_pos.copy()
 
+    def latest(self):
+        """Compatibility alias for callers using the older sample API."""
+        return self.get_latest_arm_pos()
+
     def get_latest_arm_pos_snapshot(self):
         """Return a non-consuming pose copy and its publication version."""
         with self._pose_lock:
@@ -733,10 +748,10 @@ class DualServoTeleoperatorSim:
                 # Keep scene camera/shader defaults for dual-arm viewer picking.
             )
             self.env.reset(seed=0)
-            print("Action space:", self.env.action_space)
             agents = getattr(self.env.unwrapped.agent, "agents_dict", {})
             if set(agents) != set(AGENT_IDS.values()):
                 raise ValueError(f"Scene {scene!r} must support two Flexiv Rizon4 agents")
+            self._set_custom_init_pose(agents)
             mapper_type = SingleArmWorldMapping if mapping_mode == "single-world" else ArmMapping
             self.mappings = {
                 side: mapper_type(
@@ -759,6 +774,25 @@ class DualServoTeleoperatorSim:
         except Exception:
             self.close()
             raise
+
+    def _set_custom_init_pose(self, agents):
+        """Set configured arm poses while preserving each gripper state."""
+        for side in SIDES:
+            agent = agents[AGENT_IDS[side]]
+            arm_controller = agent.controller.controllers["arm"]
+            init_qpos = np.asarray(INIT_ARM_QPOS[side], dtype=np.float64)
+            low = arm_controller.single_action_space.low
+            high = arm_controller.single_action_space.high
+            if (init_qpos.shape != (7,) or not np.isfinite(init_qpos).all()
+                    or np.any(init_qpos < low) or np.any(init_qpos > high)):
+                raise ValueError(
+                    f"INIT_ARM_QPOS[{side!r}] must contain seven finite values "
+                    "within the arm controller joint limits"
+                )
+            qpos = agent.robot.get_qpos()[0].detach().cpu().numpy().copy()
+            qpos[_arm_joint_indices(agent)] = init_qpos.astype(qpos.dtype)
+            agent.reset(qpos)
+            agent.controller.reset()
 
     def request_calibration(self):
         if all(leader.calibrated.is_set() for leader in self.leaders.values()):
