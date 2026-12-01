@@ -14,11 +14,12 @@ Flexiv Grav（Flexiv-GN01）夹爪。
 | UArm → 单臂 Rizon4 串口遥操作 | `teleop_sim.py` | 是，8 个舵机通道 |
 | 双臂 Rizon4 + Grav + STEP 立柱底座 | `dual_flexiv_viewer.py` | 否 |
 | 双臂独立关节、末端位姿和夹爪控制接口 | `FlexivDualArm-v1` | 否，可通过 Python 控制 |
+| 双 UArm → 双臂 Rizon4 串口遥操作 | `dual_teleop_sim.py` | 是，每侧 8 个舵机通道 |
 | 无窗口 CPU 物理运行 | `dual_flexiv_viewer.py --headless` | 否 |
 
-**双臂装配和控制接口已实现，双 UArm 串口遥操作尚未接入。**
-`teleop_sim.py` 当前控制一台仿真机械臂；`dual_flexiv_viewer.py` 展示双臂并保持初始姿态。
-这些入口不连接真实 Flexiv 机械臂，也不调用 Flexiv RDK。
+`teleop_sim.py` 控制单臂，`dual_teleop_sim.py` 使用两套 UArm 串口分别控制双臂，
+`dual_flexiv_viewer.py` 展示双臂并保持初始姿态。这些仿真入口不连接真实 Flexiv
+机械臂，也不调用 Flexiv RDK。
 
 ## 环境准备
 
@@ -85,6 +86,26 @@ python teleop_sim.py --robot flexiv_rizon4 --scene Empty-v1 --serial-port /dev/t
 计算后的目标角度受 Rizon4 关节限位约束。扳机相对标定位置转到 **−40° 或以下**时切换一次开合，
 松回 **−30° 或以上**后可再次触发。夹爪初始张开，按住不重复触发，松开保持当前状态。
 
+### 双 UArm → 双臂 Rizon4
+
+```bash
+python dual_teleop_sim.py --scene FlexivDualArm-v1 \
+  --left-port /dev/ttyUSB0 --right-port /dev/ttyUSB1
+```
+
+将两套主臂摆到参考姿态并松开扳机，在启动终端按 Enter 标定。左右两侧都标定成功后，
+仿真按 `--rate` 的目标频率持续步进；没有新串口姿态时保持并推进上一目标。
+串口短暂漏读时该通道沿用上一有效角度，连续 10 帧发生读取错误或串口异常会停止遥操作。
+运行过程中输入 `r` 后回车会暂停仿真并重新标定两侧；两侧重新标定成功且都收到新的姿态后恢复跟随。
+输入 `q` 后回车或按 Ctrl+C 退出。
+
+`--debug-angles` 默认关闭；启用后约每秒显示一次角度、采集频率和丢包数。
+渲染默认 30 Hz，可用 `--render-rate` 单独调整，设为 `0` 可关闭窗口渲染。
+`--max-joint-speed` 可限制关节目标变化速度，单位为 rad/s，默认 `0` 表示关闭；
+夹爪开合不受该限速影响。仿真每步推进的物理时间仍由场景 `control_freq` 决定。
+详细参数、映射和双臂安装说明见[仿真使用说明](src/simulation/README.md)及
+[双臂装配文档](src/simulation/DUAL_FLEXIV.md)。
+
 ### 查看双臂装配
 
 ```bash
@@ -139,10 +160,11 @@ python dual_flexiv_viewer.py --headless --duration 1 --output /tmp/dual_flexiv.p
 
 ```bash
 python -m unittest test_dual_flexiv test_flexiv_rizon4 test_teleop_sim
+python -m unittest test_dual_teleop_sim
 ```
 
-覆盖安装方向、关节限位、双臂独立控制、夹爪联动与接触释放、手动标定和扳机切换。
-串口硬件与交互窗口仍需在实际设备上验证。
+前一条覆盖模型、单臂和双臂装配；后一条覆盖双臂遥操作映射与控制逻辑。
+测试使用模拟串口，不验证真实 UArm 硬件、串口时序或交互窗口。
 
 ## 文档与代码入口
 
@@ -151,6 +173,7 @@ python -m unittest test_dual_flexiv test_flexiv_rizon4 test_teleop_sim
 | 仿真运行、API 与常见问题 | [src/simulation/README.md](src/simulation/README.md) |
 | 双臂坐标、准备姿态与控制示例 | [src/simulation/DUAL_FLEXIV.md](src/simulation/DUAL_FLEXIV.md) |
 | UArm 串口读取、手动标定、动作映射 | [teleop_sim.py](src/simulation/teleop_sim.py) |
+| 双 UArm 串口采集与双臂映射 | [dual_teleop_sim.py](src/simulation/dual_teleop_sim.py) |
 | 双臂查看器 | [dual_flexiv_viewer.py](src/simulation/dual_flexiv_viewer.py) |
 | 双臂环境 | [flexiv_dual_arm.py](src/simulation/mani_skill/envs/tasks/flexiv_dual_arm.py) |
 | Rizon4 与 Grav 控制器 | [flexiv_rizon4.py](src/simulation/mani_skill/agents/robots/flexiv_rizon4/flexiv_rizon4.py) |

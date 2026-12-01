@@ -151,18 +151,21 @@ python dual_teleop_sim.py --scene FlexivDualArm-v1 \
 
 1. 将两侧主臂摆到各自参考姿态，松开两侧扳机，保持不动。
 2. 在启动终端按 Enter，分别采集两侧全部通道的参考角度。
-3. 两侧都标定成功后开始跟随；未全部成功时只刷新窗口，不推进物理仿真。
+3. 两侧都标定成功后开始跟随；未全部成功时不推进物理仿真。
 4. 某侧标定失败可再次按 Enter 重试，已成功的一侧保留参考角度。
-5. 输入 `q` 后回车或 Ctrl+C 退出；串口运行异常会停止跟随并退出。
+5. 运行中输入 `r` 后回车会重新标定两侧；重新标定期间暂停物理步进，等待两侧新姿态后恢复跟随。
+6. 输入 `q` 后回车或 Ctrl+C 退出；串口运行异常会停止跟随并退出。
 
 | 参数 | 默认值 | 说明 |
 | --- | --- | --- |
 | `--scene` / `-s` | `FlexivDualArm-v1` | 直接传给环境创建；场景需支持两台 Rizon4 |
 | `--left-port` | `/dev/ttyUSB0` | 左主臂串口 |
 | `--right-port` | `/dev/ttyUSB1` | 右主臂串口 |
-| `--rate` | `50` | 与单臂相同的采集、控制循环目标频率（Hz），受串口及渲染耗时限制 |
+| `--rate` | `50` | 串口采集与物理控制循环的目标频率（Hz）；实际频率受串口、仿真步进和调度耗时影响 |
+| `--render-rate` | `30` | 窗口渲染目标频率（Hz）；设为 `0` 关闭渲染 |
 | `--mapping-mode` | `joint` | 与单臂一致的关节偏移映射；`single-world` 为可选末端映射 |
-| `--debug-angles` / `--no-debug-angles` | 开启 | 与单臂一样逐帧打印标定角度偏移（度），加左右标签；可显式关闭 |
+| `--max-joint-speed` | `0` | 最大关节目标变化速度（rad/s）；`0` 关闭限速，夹爪不受影响 |
+| `--debug-angles` / `--no-debug-angles` | 关闭 | 开启后约每秒输出左右角度、实际采集频率和丢包数 |
 | `--headless` | 关闭 | 无窗口 CPU 仿真，仍需串口及交互式终端 |
 
 空场景可直接运行：
@@ -174,14 +177,19 @@ python dual_teleop_sim.py --scene Empty-v1 --left-port /dev/ttyUSB0 --right-port
 `Empty-v1` 对双 Rizon4 保留现有左右安装方向和初始关节姿态，只显示地面与机械臂，
 不加载立柱。单臂调用仍保持原有行为。
 `--scene` 的使用方式与单臂相同，但其他单臂专用场景不一定支持双机器人。
-与单臂一样，采集和控制循环均以 `--rate` 为目标频率，仅在收到新角度数据时调用一次 `env.step`；
-没有新数据的一侧保持上一目标，两侧均无新数据时只刷新窗口。每步的仿真时长仍由场景的
-`control_freq` 决定，`--rate` 不修改物理步长。串口各自在后台采集，仿真与窗口留在主线程。
-左右参考角度、仿真初始角度和夹爪状态互相独立。与单臂一致：波特率 115200、
-串口读取超时 0.01 秒、每条命令等待 0.008 秒，PWM 范围 500–2500 对应 270°；
+两侧都标定后，控制循环按 `--rate` 持续调用 `env.step`；串口有新姿态时更新目标，
+没有新姿态时保持并推进上一目标。`--max-joint-speed` 大于 0 时，关节目标以该速度上限
+逐步逼近，默认关闭；每步限速使用 `1 / --rate` 秒作为 `dt`。每步的仿真时长仍由场景的
+`control_freq` 决定，`--rate` 不修改物理步长。串口各自在后台采集，仿真留在主线程，
+渲染按 `--render-rate` 单独调度。左右参考角度、仿真初始角度和夹爪状态互相独立。
+输入 `r` 后会清空旧姿态和旧消费版本，暂停 `env.step`，重新完成两侧 8 通道校准；
+只有两侧都发布当前校准周期的新姿态后才恢复跟随。输入 `q` 后回车或 Ctrl+C 退出。
+串口波特率为 115200，按 `#nnnPdddd!` 帧结束符同步读取，并在有限 deadline 内等待目标通道。
+PWM `500–2500` 对应标称 `270°` 换算范围；读取校验接受 `350–2650`，为机械超程留余量；
 扳机 ≤−40° 时按压切换夹爪，≥−30° 时释放重新使能，夹爪动作关闭 −1、打开 +1。
-控制器为 `pd_joint_pos`，每次控制后等待 0.01 秒，默认静/动摩擦系数均为 10、恢复系数为 0。
-相机与查看器 shader 继续使用双臂场景配置，以保留双臂视角及交互拾取。
+短暂的单通道读取错误会沿用该通道上一有效角度并计数；连续 10 帧存在读取错误或串口异常时停止。
+校准要求 8 个通道全部有效后才提交参考角度。控制器为 `pd_joint_pos`，
+默认静/动摩擦系数均为 10、恢复系数为 0。相机与查看器 shader 继续使用双臂场景配置。
 
 默认 `--mapping-mode joint` 与 `teleop_sim.py` 的策略相同：
 
@@ -199,17 +207,17 @@ python dual_teleop_sim.py --scene Empty-v1 --left-port /dev/ttyUSB0 --right-port
 不能仅凭末端“上下变左右”就判断需要交换哪两个通道。
 安装坐标和准备姿态的区别、逐关节排查步骤见 [DUAL_FLEXIV.md](DUAL_FLEXIV.md)。
 
-默认持续输出角度，格式沿用单臂并增加侧别标签，数组位置 0–7 对应舵机 000–007：
+使用 `--debug-angles` 时，约每秒输出一次状态；数组位置 0–7 对应舵机 000–007：
 
 ```text
-[left] Servo angles (degrees): [ ... ]
-[right] Servo angles (degrees): [ ... ]
+[left | 49.8 Hz | drop=0] Angles(deg): [ ... ]
+[right | 49.7 Hz | drop=0] Angles(deg): [ ... ]
 ```
 
-保留 `--debug-angles` 以兼容原命令；需要安静运行时使用 `--no-debug-angles`。例如：
+默认关闭调试输出；需要诊断时显式启用：
 
 ```bash
-python dual_teleop_sim.py --scene Empty-v1 --left-port /dev/ttyUSB0 --right-port /dev/ttyUSB1 --no-debug-angles
+python dual_teleop_sim.py --scene Empty-v1 --left-port /dev/ttyUSB0 --right-port /dev/ttyUSB1 --debug-angles
 ```
 
 可显式选择 `--mapping-mode single-world`，复现直立单臂参考的 TCP 世界坐标位移与旋转。
