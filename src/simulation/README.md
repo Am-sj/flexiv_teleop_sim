@@ -349,6 +349,57 @@ python -m unittest test_dual_teleop_real
 
 该命令需在 Linux 下运行。
 
+### 单 UArm → 单臂 Rizon4 真机
+
+单臂入口面向机器人软件 **v3.11.2**，需使用 Flexiv RDK **1.9.3**。Linux / Python 3.10
+环境的最小依赖如下：
+
+```bash
+python -m pip install numpy==1.26.4 pyserial==3.5 flexivrdk==1.9.3
+```
+
+单臂入口只连接一台 Rizon4 和一套 UArm。它会严格检查 RDK 版本；当前双臂真机入口仍要求
+RDK 1.9.4.1，若需在同一台电脑上使用两者，请分别维护依赖环境。
+
+```bash
+python single_teleop_real.py \
+  --robot-sn "RIZON4_SERIAL_NUMBER" \
+  --port /dev/serial/by-id/UARM_ID \
+  --gripper-name "GN01_DEVICE_NAME" \
+  --tool-name "CONFIGURED_TOOL_NAME"
+```
+
+`--tool-name` 可省略，默认沿用夹爪设备名。启动前人工确认机器人处于 Operational、
+IDLE 且无故障，并支撑 UArm；程序不会启用机器人或清除故障。程序打开主臂串口时会向
+8 个通道发送解锁命令。先按 Enter 确认 GN01 活动范围安全并完成夹爪和 Tool 设置；使用
+`--init-grippers` 时按提示等待初始化完成。随后摆好 UArm，按 Enter 采集标定角度；
+标定后保持 UArm 姿态不动、松开扳机，确认工作空间安全，再按 Enter 开始跟随。运行中输入
+`q` 后回车或按 Ctrl+C 退出；串口、样本或机器人状态异常会停止控制。
+
+前 7 个 UArm 通道按 `[1,-1,1,1,1,1,1]` 映射到 Rizon4 关节相对启动基准的角度，
+每关节默认偏移限幅 ±1 rad，并受 RDK 与 Rizon4 URDF 关节限位交集约束。第 8 通道
+在相对标定角度 ≤−40° 时切换 GN01 开合，松回 ≥−30° 后允许再次触发。夹爪控制默认开启，
+需提供 `--gripper-name`；`--no-grippers` 会跳过夹爪和 Tool 设置并关闭扳机控制。
+`--init-grippers` 会显式请求 GN01 初始化，且不能与 `--no-grippers` 同用。
+
+| 参数 | 默认值 | 说明 |
+| --- | --- | --- |
+| `--robot-sn` | 必填 | 单台 Rizon4 序列号 |
+| `--port` | `/dev/ttyUSB0` | UArm 串口，建议使用稳定设备路径 |
+| `--gripper-name` | 开启夹爪控制时必填 | Flexiv Elements 中 GN01 的完整设备名 |
+| `--tool-name` | 夹爪设备名 | 已配置的 Tool 名 |
+| `--rate` / `--leader-rate` | 50 Hz | 关节目标发送 / 完整 8 通道采集目标频率 |
+| `--sample-timeout` | 0.25 s | UArm 样本最大有效期，必须大于 `1 / --leader-rate` |
+| `--max-joint-offset` | 1 rad | 相对启动关节基准的单关节偏移限幅 |
+| `--max-joint-velocity` / `--max-joint-acceleration` | 0.5 rad/s / 1 rad/s² | RDK 关节速度与加速度上限 |
+| `--no-grippers` | 关闭 | 跳过夹爪与 Tool 设置以及扳机控制 |
+| `--init-grippers` | 关闭 | 显式请求 GN01 初始化 |
+| `--debug-angles` | 关闭 | 约每秒输出相对标定零点的角度 |
+
+该入口使用关节空间相对映射，不执行 IK、碰撞检测或路径规划。控制调用不是硬实时，
+RDK `Robot.Stop()` 的完成时间没有保证；紧急情况下使用现场硬件急停。程序退出只关闭
+UArm 串口，不恢复舵机力矩。首次实机使用应清空工作空间并逐关节核对方向和停止行为。
+
 ## 双臂装配
 
 ```bash
@@ -465,6 +516,7 @@ python -m unittest test_dual_teleop_real
 | --- | --- |
 | [teleop_sim.py](teleop_sim.py) | Zhonglin 串口、手动标定、扳机与关节映射 |
 | [dual_teleop_sim.py](dual_teleop_sim.py) | 双 USB 主臂采集、独立标定、双臂动作路由 |
+| [single_teleop_real.py](single_teleop_real.py) | 单 UArm 真机关节遥操作、夹爪控制与故障停机 |
 | [dual_teleop_real.py](dual_teleop_real.py) | 双 UArm 真机关节遥操作、夹爪控制与故障停机 |
 | [test_dual_teleop_real.py](test_dual_teleop_real.py) | 真机入口硬件无关回归测试 |
 | [dual_flexiv_viewer.py](dual_flexiv_viewer.py) | 双臂窗口查看、无窗口运行、PNG 输出 |
