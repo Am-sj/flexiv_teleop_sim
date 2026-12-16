@@ -377,6 +377,26 @@ class SerialLeaderTests(TeleopTestCase):
 
 
 class StartupAndControlTests(TeleopTestCase):
+    def test_sixth_joint_direction_is_side_specific(self):
+        instance, _ = self.make_teleop()
+        self.arm(instance)
+
+        offsets = np.zeros(8)
+        offsets[5] = 0.2
+        left_delta = (
+            instance.mappings["left"].convert_joints(offsets)
+            - instance.mappings["left"].initial
+        )
+        right_delta = (
+            instance.mappings["right"].convert_joints(offsets)
+            - instance.mappings["right"].initial
+        )
+
+        self.assertAlmostEqual(left_delta[5], -0.2)
+        self.assertAlmostEqual(right_delta[5], 0.2)
+        np.testing.assert_allclose(np.delete(left_delta, 5), 0.0)
+        np.testing.assert_allclose(np.delete(right_delta, 5), 0.0)
+
     def test_joint_mapping_sign_limits_and_trigger_hysteresis(self):
         mapper = teleop.ArmMapping(np.zeros(7), max_offset=0.5)
         target, edge = mapper.convert([0.2, 0.3] + [0] * 5 + [np.deg2rad(-41)])

@@ -232,11 +232,11 @@ python dual_teleop_sim.py --scene Empty-v1 --left-port /dev/ttyUSB0 --right-port
 Windows 不支持该真机入口。Linux / Python 3.10 的最小依赖如下，无需安装仿真依赖、GPU 或 ROS：
 
 ```bash
-python -m pip install numpy==1.26.4 pyserial==3.5 flexivrdk==1.9.4.1
+python -m pip install numpy==1.26.4 pyserial==3.5 flexivrdk==1.9.3
 ```
 
-该 RDK 版本对应机器人软件 v3.11.3；入口严格检查版本，不支持 RDK 2.x。
-目标 Linux 还须满足 1.9.4.1 wheel 的 Python 版本、CPU 架构及 glibc 要求；
+该 RDK 版本对应机器人软件 v3.11.2；入口严格检查版本，不支持 RDK 2.x。
+目标 Linux 还须满足 1.9.3 wheel 的 Python 版本、CPU 架构及 glibc 要求；
 若 pip 提示无匹配包，应使用匹配环境，不应直接升级到 RDK 2.x。
 以下命令仍从 `src/simulation` 执行。
 
@@ -331,7 +331,7 @@ SDK 调用保留在同一主线程；有效期内允许复用样本并重复发�
 退出时依次尽力调用已参与切模机器人的 `Robot.Stop()`，随后清理夹爪与串口。
 两台机器人的停止调用不是同时执行；若第一侧调用阻塞，第二侧的停止会延后。
 紧急情况下使用现场硬件急停，不要依赖 `q`、Ctrl+C 或程序故障处理代替硬件急停。
-RDK 1.9.4.1 的原生 `Robot.Stop()` 阻塞至完全停止，无法保证停止完成期限，
+RDK 的原生 `Robot.Stop()` 是同步调用，无法保证停止完成期限，
 也无法保证两臂同时停稳。此入口不是硬实时控制，没有碰撞检测或路径规划，不能替代硬件急停。
 
 本次 Linux 验证环境为 WSL2 Ubuntu、Python 3.10.12、glibc 2.35，
@@ -358,8 +358,8 @@ python -m unittest test_dual_teleop_real
 python -m pip install numpy==1.26.4 pyserial==3.5 flexivrdk==1.9.3
 ```
 
-单臂入口只连接一台 Rizon4 和一套 UArm。它会严格检查 RDK 版本；当前双臂真机入口仍要求
-RDK 1.9.4.1，若需在同一台电脑上使用两者，请分别维护依赖环境。
+单臂和双臂真机入口均面向机器人软件 v3.11.2，并严格检查 RDK 1.9.3 版本。
+在同一台电脑上使用两种入口时可共用该依赖环境。
 
 ```bash
 python single_teleop_real.py \

@@ -1,6 +1,6 @@
 """Control two Flexiv Rizon4 robots from two UArm leaders.
 
-This entrypoint targets flexivrdk 1.9.4.1 (robot software v3.11.3).
+This entrypoint targets flexivrdk 1.9.3 (robot software v3.11.2).
 No robot is enabled and no fault is cleared by this program.
 """
 
@@ -22,7 +22,7 @@ import serial
 
 
 SIDES = ("left", "right")
-REQUIRED_RDK_VERSION = "1.9.4.1"
+REQUIRED_RDK_VERSION = "1.9.3"
 BAUDRATE = 115200
 NUM_SERVOS = 8
 PWM_MIN = 500
@@ -30,7 +30,14 @@ PWM_MAX = 2500
 ANGLE_RANGE_DEG = 270
 TRIGGER_PRESS_ANGLE = np.deg2rad(-40.0)
 TRIGGER_RELEASE_ANGLE = np.deg2rad(-30.0)
-JOINT_SIGNS = np.array([1, -1, 1, 1, 1, 1, 1], dtype=np.float64)
+JOINT_SIGNS = np.array([1, -1, 1, 1, 1, -1, 1], dtype=np.float64)
+# The left UArm is mounted with the sixth input axis reversed relative to the
+# right-side mapping. Keep this side-specific so the right arm retains its
+# established direction.
+SIDE_JOINT_SIGNS = {
+    "left": JOINT_SIGNS * np.array([1, 1, 1, 1, 1, -1, 1], dtype=np.float64),
+    "right": JOINT_SIGNS,
+}
 # Hard joint stops copied from mani_skill/assets/robots/flexiv_rizon4/rizon4.urdf.
 RIZON4_Q_MIN = np.array(
     [-2.8798, -2.3562, -3.0543, -1.9548, -3.0543, -1.4835, -3.0543],
@@ -324,7 +331,7 @@ class ArmMapping:
     """Map one leader's relative joint motion and trigger hysteresis."""
 
     def __init__(self, initial, max_offset=MAX_JOINT_OFFSET,
-                 q_min=None, q_max=None):
+                 q_min=None, q_max=None, joint_signs=None):
         self.initial = np.asarray(initial, dtype=np.float64).copy()
         self.q_min = np.asarray(
             RIZON4_Q_MIN if q_min is None else q_min, dtype=np.float64
@@ -342,6 +349,13 @@ class ArmMapping:
         if not np.isfinite(max_offset) or max_offset <= 0:
             raise ValueError("max joint offset must be finite and positive")
         self.max_offset = float(max_offset)
+        self.joint_signs = np.asarray(
+            JOINT_SIGNS if joint_signs is None else joint_signs, dtype=np.float64
+        ).copy()
+        if (self.joint_signs.shape != (7,)
+                or not np.isfinite(self.joint_signs).all()
+                or np.any(np.abs(self.joint_signs) != 1)):
+            raise ValueError("Joint signs must contain seven finite +1/-1 values")
         self.closed = False
         self.pressed = False
 
@@ -356,7 +370,7 @@ class ArmMapping:
         offsets = np.asarray(offsets, dtype=np.float64)
         if offsets.shape != (8,) or not np.isfinite(offsets).all():
             raise ValueError("Expected eight finite calibrated UArm offsets")
-        joint_offsets = np.clip(offsets[:7] * JOINT_SIGNS,
+        joint_offsets = np.clip(offsets[:7] * self.joint_signs,
                                 -self.max_offset, self.max_offset)
         return np.clip(self.initial + joint_offsets, self.q_min, self.q_max)
 
@@ -771,7 +785,6 @@ class DualRealTeleoperator:
                         or values["min_width"] >= values["max_width"]
                         or values["min_vel"] <= 0
                         or values["min_vel"] > values["max_vel"]
-                        or values["min_force"] <= 0
                         or values["min_force"] > values["max_force"]):
                     raise ValueError(f"{side} gripper returned invalid parameters")
                 self.gripper_params[side] = values
@@ -804,6 +817,7 @@ class DualRealTeleoperator:
             self.mappings[side] = ArmMapping(
                 baseline, max_offset=self.max_joint_offset,
                 q_min=limits["q_min"], q_max=limits["q_max"],
+                joint_signs=SIDE_JOINT_SIGNS[side],
             )
         previous = latest.copy()
         self._trigger_sequences = {side: latest[side].sequence for side in SIDES}
@@ -853,7 +867,7 @@ class DualRealTeleoperator:
 
     def _warn_mapping_limits(self, side, offsets, target):
         mapping = self.mappings[side]
-        raw = offsets[:7] * JOINT_SIGNS
+        raw = offsets[:7] * mapping.joint_signs
         if (np.any(np.abs(raw) > mapping.max_offset)
                 or not np.allclose(mapping.initial + raw, target, rtol=0, atol=1e-12)):
             self._warn_limited(
@@ -993,8 +1007,8 @@ class DualRealTeleoperator:
         if self._closed:
             return
         self._closed = True
-        # Stop is blocking in RDK 1.9.4.1. Try each controlled robot before gripper
-        # cleanup, but a hung native Stop cannot be given a Python deadline here.
+        # Stop is a synchronous native call with no Python deadline. Try each controlled
+        # robot before gripper cleanup.
         for side, robot in self.robots.items():
             if side not in self.control_modes:
                 continue

@@ -113,6 +113,10 @@ class SingleRealTeleoperator:
         self._start_confirmed_at = None
         self._control_mode_entered = False
         self._gripper_commanded = False
+        self._gripper_target_width = None
+        self._gripper_feedback_deadline = 0.0
+        self._gripper_feedback_next = 0.0
+        self._gripper_motion_reported = False
         self.robot = None
         self.leader = None
         self.gripper = None
@@ -375,6 +379,19 @@ class SingleRealTeleoperator:
             baseline, max_offset=self.max_joint_offset,
             q_min=self.joint_limits["q_min"], q_max=self.joint_limits["q_max"],
         )
+        if self.grippers_enabled:
+            gripper_state = self._call_sdk("Gripper.states", self.gripper.states)
+            if not np.isfinite(gripper_state.width):
+                raise ValueError("Gripper returned an invalid initial width")
+            midpoint = (self.gripper_params["min_width"]
+                        + self.gripper_params["max_width"]) / 2.0
+            self.mapping.closed = gripper_state.width <= midpoint
+            if self.debug_angles:
+                state = "closed" if self.mapping.closed else "open"
+                print(
+                    f"[GRIPPER] initial state: {state}, "
+                    f"width={gripper_state.width:.4f} m"
+                )
         self.latest_sample = sample
         self.previous_sample = sample
         self._check_robot_state(self.rdk.Mode.IDLE)
@@ -389,14 +406,50 @@ class SingleRealTeleoperator:
         width = params["min_width"] if closed else params["max_width"]
         velocity = min(max(GRIPPER_VELOCITY, params["min_vel"]), params["max_vel"])
         force = min(max(GRIPPER_FORCE, params["min_force"]), params["max_force"])
+        self._gripper_commanded = True
+        self._call_sdk("Gripper.Move", self.gripper.Move, width, velocity, force)
         if self.debug_angles:
             action = "close" if closed else "open"
             print(
-                f"[GRIPPER] {action}: width={width:.4f} m, "
+                f"[GRIPPER] {action} command accepted: target_width={width:.4f} m, "
                 f"velocity={velocity:.4f} m/s, force_limit={force:.1f} N"
             )
-        self._gripper_commanded = True
-        self._call_sdk("Gripper.Move", self.gripper.Move, width, velocity, force)
+        self._gripper_target_width = width
+        self._gripper_feedback_deadline = time.monotonic() + 3.0
+        self._gripper_feedback_next = time.monotonic() + 0.1
+        self._gripper_motion_reported = False
+
+    def _poll_gripper_feedback(self, now):
+        if (not self.debug_angles or self._gripper_target_width is None
+                or now < self._gripper_feedback_next):
+            return
+        state = self._call_sdk("Gripper.states", self.gripper.states)
+        self._gripper_feedback_next = now + 0.1
+        target = self._gripper_target_width
+        if state.is_moving:
+            if not self._gripper_motion_reported:
+                print(
+                    f"[GRIPPER] moving: width={state.width:.4f} m, "
+                    f"force={state.force:.1f} N"
+                )
+                self._gripper_motion_reported = True
+            if now < self._gripper_feedback_deadline:
+                return
+        if abs(state.width - target) <= 0.002:
+            print(
+                f"[GRIPPER] target reached: width={state.width:.4f} m, "
+                f"force={state.force:.1f} N"
+            )
+            self._gripper_target_width = None
+            return
+        if now >= self._gripper_feedback_deadline:
+            print(
+                f"[WARN] Gripper did not reach target_width={target:.4f} m within 3 s; "
+                f"feedback_width={state.width:.4f} m, force={state.force:.1f} N, "
+                f"is_moving={state.is_moving}",
+                file=sys.stderr,
+            )
+            self._gripper_target_width = None
 
     def run_control(self):
         self._arm_after_confirmation()
@@ -429,11 +482,9 @@ class SingleRealTeleoperator:
             self._check_robot_state(self.rdk.Mode.NRT_JOINT_POSITION)
             self._call_sdk("Robot.SendJointPosition", self.robot.SendJointPosition,
                            target.tolist(), ZERO_VEL, self.max_vel, self.max_acc)
+            self._poll_gripper_feedback(tick)
             if self.latest_sample.sequence > trigger_sequence:
                 if mapping.update_trigger(self.latest_sample.offsets[7]) and self.grippers_enabled:
-                    if self.debug_angles:
-                        state = "closed" if mapping.closed else "open"
-                        print(f"[GRIPPER] UArm trigger toggled gripper {state}")
                     self._command_gripper(mapping.closed)
                 trigger_sequence = self.latest_sample.sequence
             first_command = False
