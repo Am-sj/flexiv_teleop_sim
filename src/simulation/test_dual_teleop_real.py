@@ -377,7 +377,7 @@ class SerialLeaderTests(TeleopTestCase):
 
 
 class StartupAndControlTests(TeleopTestCase):
-    def test_sixth_joint_direction_is_side_specific(self):
+    def test_sixth_joint_direction_is_forward_on_both_arms(self):
         instance, _ = self.make_teleop()
         self.arm(instance)
 
@@ -392,7 +392,7 @@ class StartupAndControlTests(TeleopTestCase):
             - instance.mappings["right"].initial
         )
 
-        self.assertAlmostEqual(left_delta[5], -0.2)
+        self.assertAlmostEqual(left_delta[5], 0.2)
         self.assertAlmostEqual(right_delta[5], 0.2)
         np.testing.assert_allclose(np.delete(left_delta, 5), 0.0)
         np.testing.assert_allclose(np.delete(right_delta, 5), 0.0)

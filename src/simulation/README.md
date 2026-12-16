@@ -271,6 +271,59 @@ python dual_teleop_real.py \
   --right-tool-name "RIGHT_CONFIGURED_TOOL_NAME"
 ```
 
+#### 同步采集 LeRobot 数据（头部 D435i + 双腕部 D405）
+
+在同一个已安装遥操作、Flexiv RDK、LeRobot 和 `pyrealsense2` 的环境里运行；先列出相机型号与序列号，再把对应序列号填入启动命令：
+
+```bash
+python lerobot_recording.py
+```
+
+本套设备布局为 D435i 用作头部/全局相机，两台 D405 分别安装在左、右手腕。启动示例（序列号、机器人和串口参数均替换为现场值）：
+
+```bash
+python dual_teleop_real.py \
+  --left-robot-sn "LEFT_RIZON4_SERIAL_NUMBER" \
+  --right-robot-sn "RIGHT_RIZON4_SERIAL_NUMBER" \
+  --left-port /dev/serial/by-id/LEFT_UARM_ID \
+  --right-port /dev/serial/by-id/RIGHT_UARM_ID \
+  --left-gripper-name "LEFT_GN01_DEVICE_NAME" \
+  --right-gripper-name "RIGHT_GN01_DEVICE_NAME" \
+  --record-dataset \
+  --camera-top-serial "HEAD_D435I_SERIAL" \
+  --camera-left-wrist-serial "LEFT_D405_SERIAL" \
+  --camera-right-wrist-serial "RIGHT_D405_SERIAL" \
+  --dataset-root ./datasets/flexiv_dual_rizon4 \
+  --repo-id local/flexiv_dual_rizon4 \
+  --task "Pick up the object and place it in the tray" \
+  --record-fps 30 --camera-fps 30 --camera-width 640 --camera-height 480
+```
+
+数据集和三台相机会在连接/初始化遥操作硬件之前完成启动检查。完成现有的双臂标定、夹爪/Tool 设置及最终确认后，在运行终端输入以下命令并按 Enter：
+
+| 输入 | 行为 |
+| --- | --- |
+| `s` | 开始一个 episode |
+| `e` | 保存当前 episode；不足 2 帧时自动丢弃 |
+| `d` | 丢弃当前 episode |
+| `q` | 保存当前 episode 后停止遥操作 |
+| Ctrl+C / 故障 | 丢弃尚未完成的 episode；此前已保存的 episode 保留 |
+
+**退出后追采**：用 `e` 保存，等出现 `Episode saved`，输入 `q` 并等待程序完全退出。
+下次在同一工作目录运行上一次的完整采集命令，只把 `--record-dataset` 改为
+`--record-dataset --resume`。保持原来的 `--dataset-root`、`--repo-id`、
+录制帧率、分辨率、夹爪配置和相机左右顺序。例如原数据是 5 Hz，就继续使用 `--record-fps 5`。
+看到 `Resuming 20 saved episodes` 表示已有 20 条；重新完成标定和确认后，输入 `s` 开始第 21 条。
+
+新建目录不要加 `--resume`；已有目录不加该参数会拒绝启动。上一次只创建了
+`meta/info.json`、尚无轨迹的目录也可用 `--resume` 从第 1 条开始。
+追采仅追加新轨迹，不恢复未保存的半条轨迹。不要同时启动两个进程写同一个目录；
+若断电或强制结束后元数据不完整，请先备份检查，不要删除原目录。
+
+每帧包含 `observation.state`、`action`、`task` 和 `observation.images.top`、`observation.images.wrist_left`、`observation.images.wrist_right` 三路 RGB 视频。默认 state/action 为左右臂各 7 个关节位置及各 1 个夹爪宽度（共 16 维）；使用 `--no-grippers` 时为 14 维。动作记录的是遥操作目标关节角和夹爪开合目标，state 是采样时读取的机器人实测关节角及夹爪宽度。目录是本地数据集；先完成采集与质量检查，再按 π0.5 数据准备要求转换/上传，不要把本地 `repo-id` 误认为已上传 Hugging Face。
+
+如要调整相机/采样参数，可用 `--record-fps`、`--camera-fps`、`--camera-width`、`--camera-height`、`--max-camera-age` 和 `--max-camera-skew`。录制频率不能高于相机 FPS（默认均为 30 Hz）；任何相机掉帧过旧、三路采集时间差过大、视频写入队列溢出或编码失败都会中断遥操作，避免静默生成错位数据。首次请先用短 episode 检查三路画面、关节方向、夹爪数值和保存结果。
+
 `--no-grippers` 同时跳过本入口的夹爪与 Tool 设置，此时 Tool 名参数不会执行
 `Tool.Switch`；现场仍须手动配置实际工具/负载，不表示移除了物理夹爪。
 该选项下可省略夹爪名称，且不能与 `--init-grippers` 同用。

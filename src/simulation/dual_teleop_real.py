@@ -20,6 +20,11 @@ import time
 import numpy as np
 import serial
 
+try:
+    from lerobot_recording import LeRobotRecorder
+except ImportError:  # Importing the teleop module should not require LeRobot.
+    LeRobotRecorder = None
+
 
 SIDES = ("left", "right")
 REQUIRED_RDK_VERSION = "1.9.3"
@@ -30,14 +35,7 @@ PWM_MAX = 2500
 ANGLE_RANGE_DEG = 270
 TRIGGER_PRESS_ANGLE = np.deg2rad(-40.0)
 TRIGGER_RELEASE_ANGLE = np.deg2rad(-30.0)
-JOINT_SIGNS = np.array([1, -1, 1, 1, 1, -1, 1], dtype=np.float64)
-# The left UArm is mounted with the sixth input axis reversed relative to the
-# right-side mapping. Keep this side-specific so the right arm retains its
-# established direction.
-SIDE_JOINT_SIGNS = {
-    "left": JOINT_SIGNS * np.array([1, 1, 1, 1, 1, -1, 1], dtype=np.float64),
-    "right": JOINT_SIGNS,
-}
+JOINT_SIGNS = np.array([1, -1, 1, 1, 1, 1, 1], dtype=np.float64)
 # Hard joint stops copied from mani_skill/assets/robots/flexiv_rizon4/rizon4.urdf.
 RIZON4_Q_MIN = np.array(
     [-2.8798, -2.3562, -3.0543, -1.9548, -3.0543, -1.4835, -3.0543],
@@ -398,7 +396,7 @@ class DualRealTeleoperator:
                  leader_rate=50.0, serial_timeout=0.025, sample_timeout=0.25,
                  first_sample_timeout=2.0, max_sample_skew=0.1,
                  start_tolerance=0.05, max_joint_step=0.35, stop_event=None,
-                 left_tool_name=None, right_tool_name=None):
+                 left_tool_name=None, right_tool_name=None, recorder=None):
         _require_linux()
         for label, value in (("left_robot_sn", left_robot_sn),
                              ("right_robot_sn", right_robot_sn),
@@ -467,6 +465,7 @@ class DualRealTeleoperator:
         self.max_joint_velocity = float(max_joint_velocity)
         self.max_joint_acceleration = float(max_joint_acceleration)
         self.debug_angles = debug_angles
+        self.recorder = recorder
         self.max_acc = [self.max_joint_acceleration] * 7
         self.rdk = rdk
         try:
@@ -556,8 +555,18 @@ class DualRealTeleoperator:
 
     def _poll_exit(self):
         lines = self._read_terminal_lines(0.0)
-        if self._stdin_eof or any(line.strip().lower() in {"q", "quit"} for line in lines):
+        for line in lines:
+            command = line.strip().lower()
+            if command in {"q", "quit"}:
+                if self.recorder is not None:
+                    self.recorder.stop_episode(save=True)
+                self.stop_event.set()
+            elif self.recorder is not None and command:
+                self.recorder.handle_command(command)
+        if self._stdin_eof:
             self.stop_event.set()
+        if self.recorder is not None:
+            self.recorder.raise_if_failed()
         return self.stop_event.is_set()
 
     def wait_for_key(self, prompt):
@@ -817,7 +826,7 @@ class DualRealTeleoperator:
             self.mappings[side] = ArmMapping(
                 baseline, max_offset=self.max_joint_offset,
                 q_min=limits["q_min"], q_max=limits["q_max"],
-                joint_signs=SIDE_JOINT_SIGNS[side],
+                joint_signs=JOINT_SIGNS,
             )
         previous = latest.copy()
         self._trigger_sequences = {side: latest[side].sequence for side in SIDES}
@@ -898,6 +907,38 @@ class DualRealTeleoperator:
             self.stop_event.wait(min(0.02, max(0.0, deadline - time.monotonic())))
         return previous
 
+    def _record_control_sample(self, targets):
+        if self.recorder is None or not self.recorder.should_sample():
+            return
+        states = []
+        actions = []
+        for side in SIDES:
+            q = np.asarray(
+                self._call_sdk(f"{side} Robot.states", self.robots[side].states).q,
+                dtype=np.float64,
+            )
+            if q.shape != (7,) or not np.isfinite(q).all():
+                raise ValueError(f"{side} robot returned invalid recording state")
+            states.extend(q.tolist())
+            actions.extend(np.asarray(targets[side], dtype=np.float64).tolist())
+            if self.grippers_enabled:
+                gripper_state = self._call_sdk(
+                    f"{side} Gripper.states", self.grippers[side].states
+                )
+                width = float(gripper_state.width)
+                if not np.isfinite(width):
+                    raise ValueError(f"{side} gripper returned invalid recording width")
+                params = self.gripper_params[side]
+                states.append(width)
+                actions.append(
+                    params["min_width"] if self.mappings[side].closed
+                    else params["max_width"]
+                )
+        self.recorder.add_frame(
+            np.asarray(states, dtype=np.float32),
+            np.asarray(actions, dtype=np.float32),
+        )
+
     def run_control(self):
         self._arm_after_confirmation()
         latest = self._start_samples.copy()
@@ -909,6 +950,9 @@ class DualRealTeleoperator:
         ticks = overruns = 0
         print("[INFO] Teleoperation running. Type q then Enter to stop. "
               "Samples may be reused only while fresh; SDK stop completion has no deadline.")
+        if self.recorder is not None:
+            print("[RECORD] Enter s to start an episode, e to save, d to discard, "
+                  "q to save the active episode and stop.")
         while not self.stop_event.is_set():
             tick = time.monotonic()
             self._poll_exit()
@@ -957,6 +1001,7 @@ class DualRealTeleoperator:
                     closed = self._pending_gripper_targets[side].pop(0)
                     self._command_gripper(side, closed=closed)
                     previous = self._assert_control_ready(latest, previous)
+            self._record_control_sample(targets)
             first_command = False
             elapsed = time.monotonic() - tick
             ticks += 1
@@ -1083,6 +1128,27 @@ def parse_args(argv=None):
     parser.add_argument("--init-grippers", action="store_true",
                         help="Deliberately call Gripper.Init before final start confirmation")
     parser.add_argument("--debug-angles", action="store_true")
+    parser.add_argument("--record-dataset", action="store_true",
+                        help="Record episodes to a local LeRobot dataset")
+    parser.add_argument("--resume", action="store_true",
+                        help="Append new episodes to the existing local --dataset-root")
+    parser.add_argument("--dataset-root", default="./datasets/flexiv_dual_rizon4",
+                        help="Local dataset directory")
+    parser.add_argument("--repo-id", default="local/flexiv_dual_rizon4",
+                        help="LeRobot dataset identifier, e.g. local/flexiv_dual_rizon4")
+    parser.add_argument("--task", default="Bimanual teleoperation",
+                        help="Task label stored with every recorded frame")
+    parser.add_argument("--camera-top-serial")
+    parser.add_argument("--camera-left-wrist-serial")
+    parser.add_argument("--camera-right-wrist-serial")
+    parser.add_argument("--record-fps", type=int, default=30)
+    parser.add_argument("--camera-fps", type=int, default=30)
+    parser.add_argument("--camera-width", type=int, default=640)
+    parser.add_argument("--camera-height", type=int, default=480)
+    parser.add_argument("--max-camera-age", type=float, default=0.12,
+                        help="Maximum allowed camera frame age in seconds")
+    parser.add_argument("--max-camera-skew", type=float, default=0.10,
+                        help="Maximum capture-time skew across the three cameras")
     args = parser.parse_args(argv)
     for name in ("left_robot_sn", "right_robot_sn", "left_port", "right_port"):
         if not getattr(args, name).strip():
@@ -1096,6 +1162,26 @@ def parse_args(argv=None):
         )
     if args.init_grippers and args.no_grippers:
         parser.error("--init-grippers cannot be combined with --no-grippers")
+    camera_serial_args = (args.camera_top_serial, args.camera_left_wrist_serial,
+                          args.camera_right_wrist_serial)
+    if args.resume and not args.record_dataset:
+        parser.error("--resume requires --record-dataset")
+    if args.record_dataset:
+        if LeRobotRecorder is None:
+            parser.error("LeRobot is unavailable; activate the configured lerobot environment")
+        if any(not value or not value.strip() for value in camera_serial_args):
+            parser.error("--record-dataset requires all three camera serial arguments")
+        if len(set(camera_serial_args)) != 3:
+            parser.error("The three camera serial numbers must be distinct")
+        if not args.task.strip() or not args.repo_id.strip() or not args.dataset_root.strip():
+            parser.error("--task, --repo-id and --dataset-root must not be empty")
+        if not 1 <= args.record_fps <= args.camera_fps <= 60:
+            parser.error("Require 1 <= --record-fps <= --camera-fps <= 60")
+        if args.camera_width <= 0 or args.camera_height <= 0:
+            parser.error("Camera width and height must be positive")
+        if (not np.isfinite(args.max_camera_age) or args.max_camera_age <= 0
+                or not np.isfinite(args.max_camera_skew) or args.max_camera_skew <= 0):
+            parser.error("Camera age and skew limits must be finite and positive")
     for name in ("left_gripper_name", "right_gripper_name", "left_tool_name",
                  "right_tool_name"):
         value = getattr(args, name)
@@ -1122,6 +1208,7 @@ def main(argv=None):
     stop_event = Event()
     handlers = {}
     teleoperator = None
+    recorder = None
 
     def request_stop(signum, frame):
         stop_event.set()
@@ -1129,6 +1216,26 @@ def main(argv=None):
     try:
         for signum in (signal.SIGINT, signal.SIGTERM):
             handlers[signum] = signal.signal(signum, request_stop)
+        if args.record_dataset:
+            recorder = LeRobotRecorder(
+                root=args.dataset_root,
+                resume=args.resume,
+                repo_id=args.repo_id,
+                task=args.task,
+                camera_serials={
+                    "top": args.camera_top_serial,
+                    "wrist_left": args.camera_left_wrist_serial,
+                    "wrist_right": args.camera_right_wrist_serial,
+                },
+                include_grippers=not args.no_grippers,
+                record_fps=args.record_fps,
+                camera_fps=args.camera_fps,
+                width=args.camera_width,
+                height=args.camera_height,
+                max_camera_age=args.max_camera_age,
+                max_camera_skew=args.max_camera_skew,
+            )
+            recorder.start()
         teleoperator = DualRealTeleoperator(
             left_robot_sn=args.left_robot_sn,
             right_robot_sn=args.right_robot_sn,
@@ -1153,6 +1260,7 @@ def main(argv=None):
             init_grippers=args.init_grippers,
             debug_angles=args.debug_angles,
             stop_event=stop_event,
+            recorder=recorder,
         )
         teleoperator.run()
     except _StopRequested:
@@ -1167,8 +1275,13 @@ def main(argv=None):
             if teleoperator is not None:
                 teleoperator.close()
         finally:
-            for signum, previous in handlers.items():
-                signal.signal(signum, previous)
+            try:
+                if recorder is not None:
+                    # An active episode is deliberately not committed on abnormal exit.
+                    recorder.close()
+            finally:
+                for signum, previous in handlers.items():
+                    signal.signal(signum, previous)
     return 0
 
 
